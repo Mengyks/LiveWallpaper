@@ -26,6 +26,8 @@
 #include <wrl.h>
 
 #include <filesystem>
+#include <format>
+#include <string>
 #include <utility>
 
 namespace lwp::players {
@@ -51,6 +53,74 @@ std::wstring WebViewUserDataFolder()
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);
     return dir.wstring();
+}
+
+// 宽字符（WebView2 返回的 JSON 是宽字符）转 UTF-8，便于日志/字符串处理
+std::string WideToUtf8(std::wstring_view text)
+{
+    if (text.empty())
+    {
+        return {};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+    {
+        return {};
+    }
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+// 从扁平 JSON 里提取字符串字段，例如 ExtractJsonStringField(json, "type")。
+// 这是给 v1 简单协议用的最小实现：只处理 "key": "value" 形式（支持 \" 转义），
+// 不处理嵌套对象/数组/Unicode 转义；等协议复杂化后替换成正式 JSON 库。
+std::string ExtractJsonStringField(std::string_view json, std::string_view field)
+{
+    const std::string needle = std::format("\"{}\"", field);
+    size_t pos = json.find(needle);
+    if (pos == std::string_view::npos)
+    {
+        return {};
+    }
+    pos += needle.size();
+    auto skipSpace = [&]() {
+        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
+                                     json[pos] == '\r' || json[pos] == '\n'))
+        {
+            ++pos;
+        }
+    };
+    skipSpace();
+    if (pos >= json.size() || json[pos] != ':')
+    {
+        return {};
+    }
+    ++pos;
+    skipSpace();
+    if (pos >= json.size() || json[pos] != '"')
+    {
+        return {};
+    }
+    ++pos;
+    std::string out;
+    while (pos < json.size())
+    {
+        const char c = json[pos++];
+        if (c == '\\' && pos < json.size())
+        {
+            out.push_back(json[pos++]);  // 简化处理：直接取转义后的字符
+            continue;
+        }
+        if (c == '"')
+        {
+            break;
+        }
+        out.push_back(c);
+    }
+    return out;
 }
 
 }  // namespace
@@ -128,6 +198,7 @@ void WebPlayer::Shutdown()
     envReady_ = false;
     envFailed_ = false;
     assetDir_.clear();
+    paused_ = false;
 }
 
 // 为某台显示器登记一条记录，并在环境就绪时发起控制器创建（异步）。
@@ -352,7 +423,26 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
         return;
     }
 
-    // （6）NavigationCompleted：页面加载完成后回调。
+    // （6）WebMessageReceived：接收 JS 通过 chrome.webview.postMessage 发来的消息。
+    //     参数 get_WebMessageAsJson 返回一段 JSON 字符串（LPWSTR，需 CoTaskMemFree 释放）；
+    //     内容由 OnWebMessage 解析（当前支持 ready / state / error 三种 type）。
+    const HRESULT msgEvHr = entry->webview->add_WebMessageReceived(
+        Microsoft::WRL::Callback<ICoreWebView2WebMessageReceivedEventHandler>(
+            [this, displayIndex](ICoreWebView2*,
+                                 ICoreWebView2WebMessageReceivedEventArgs* args) -> HRESULT {
+                LPWSTR rawJson = nullptr;
+                if (args && SUCCEEDED(args->get_WebMessageAsJson(&rawJson)) && rawJson)
+                {
+                    const std::string json = WideToUtf8(rawJson);
+                    CoTaskMemFree(rawJson);
+                    OnWebMessage(displayIndex, json);
+                }
+                return S_OK;
+            })
+            .Get(),
+        &entry->webMessageToken);
+
+    // （7）NavigationCompleted：页面加载完成后回调。
     //     成功 → SetEntryActive(true)：App 的 16ms 渲染定时器会跳过底层演示动画 Present；
     //     失败 → active=false：底层演示动画继续/恢复显示。
     const HRESULT navEvHr = entry->webview->add_NavigationCompleted(
@@ -375,7 +465,7 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
             .Get(),
         &entry->navToken);  // 保存令牌，CloseEntry 时 remove 掉事件订阅
 
-    // （7）ProcessFailed：浏览器/渲染进程崩溃等异常。MVP 阶段不自动重建控制器，
+    // （8）ProcessFailed：浏览器/渲染进程崩溃等异常。MVP 阶段不自动重建控制器，
     //     标记 active=false，让底层演示动画恢复显示（日志记录错误原因）。
     const HRESULT failEvHr = entry->webview->add_ProcessFailed(
         Microsoft::WRL::Callback<ICoreWebView2ProcessFailedEventHandler>(
@@ -397,13 +487,88 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
             })
             .Get(),
         &entry->processFailedToken);
-    log::Info("WebView2 事件注册：display={} navHr=0x{:08X} failHr=0x{:08X}",
-              displayIndex, static_cast<unsigned>(navEvHr), static_cast<unsigned>(failEvHr));
+    log::Info("WebView2 事件注册：display={} navHr=0x{:08X} failHr=0x{:08X} msgHr=0x{:08X}",
+              displayIndex, static_cast<unsigned>(navEvHr), static_cast<unsigned>(failEvHr),
+              static_cast<unsigned>(msgEvHr));
 
-    // （8）开始导航到映射后的视频壁纸页面
+    // （9）开始导航到映射后的视频壁纸页面
     const HRESULT navHr = entry->webview->Navigate(L"https://wallpaper.local/index.html");
     log::Info("WebView2 发起导航：display={} hr=0x{:08X}", displayIndex,
               static_cast<unsigned>(navHr));
+}
+
+// 处理 JS 发来的消息（协议 v1，详见 web_player.h 顶部说明）：
+//   ready → 页面+视频元数据就绪；标记 ready 并立刻把当前 paused_ 状态同步给页面
+//   state → JS 执行完暂停/恢复指令后的真实状态回传（仅日志）
+//   error → JS 上报的视频/播放错误
+void WebPlayer::OnWebMessage(std::size_t displayIndex, std::string_view json)
+{
+    DisplayEntry* entry = FindEntry(displayIndex);
+    if (!entry)
+    {
+        return;  // 显示器已卸载，消息直接忽略
+    }
+
+    const std::string type = ExtractJsonStringField(json, "type");
+    if (type == "ready")
+    {
+        entry->ready = true;
+        log::Info("JS 事件：display={} ready（{}）", displayIndex, json);
+        // 页面就绪后同步当前状态：如果之前处于暂停，重建/重挂后依然保持暂停
+        SendStateTo(*entry);
+    }
+    else if (type == "state")
+    {
+        log::Info("JS 事件：display={} state（{}）", displayIndex, json);
+    }
+    else if (type == "error")
+    {
+        log::Error("JS 事件：display={} error（{}）", displayIndex, json);
+    }
+    else
+    {
+        log::Warn("JS 事件：display={} 未知类型（{}）", displayIndex, json);
+    }
+}
+
+// 向单个页面发送宿主状态事件（PostWebMessageAsJson：JS 侧 event.data 直接是解析好的对象）
+void WebPlayer::SendStateTo(DisplayEntry& entry)
+{
+    if (!entry.webview)
+    {
+        return;
+    }
+    const std::wstring json = paused_
+        ? L"{\"version\":1,\"type\":\"state\",\"paused\":true}"
+        : L"{\"version\":1,\"type\":\"state\",\"paused\":false}";
+    const HRESULT hr = entry.webview->PostWebMessageAsJson(json.c_str());
+    if (FAILED(hr))
+    {
+        log::Error("宿主事件发送失败：display={} state paused={} hr=0x{:08X}",
+                   entry.index, paused_, static_cast<unsigned>(hr));
+    }
+    else
+    {
+        log::Info("宿主事件：display={} state paused={}", entry.index, paused_);
+    }
+}
+
+// 切换暂停状态：保存到 paused_，并广播给所有已 ready 的页面。
+// 未 ready 的页面在 ready 回调里会自动收到当前状态，不会漏发。
+void WebPlayer::SetPaused(bool paused, std::string_view reason)
+{
+    paused_ = paused;
+    std::size_t sent = 0;
+    for (auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            SendStateTo(*entry);
+            ++sent;
+        }
+    }
+    log::Info("WebPlayer 暂停状态：paused={}（原因：{}），通知 {} 个就绪页面",
+              paused_, reason.empty() ? std::string_view("无") : reason, sent);
 }
 
 void WebPlayer::SetEntryActive(DisplayEntry& entry, bool active)
@@ -440,6 +605,10 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
         {
             entry.webview->remove_ProcessFailed(entry.processFailedToken);
         }
+        if (entry.webMessageToken.value != 0)
+        {
+            entry.webview->remove_WebMessageReceived(entry.webMessageToken);
+        }
     }
     if (entry.compController)
     {
@@ -457,6 +626,8 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     entry.dcomp.Reset();
     entry.controllerRequested = false;
     entry.active = false;
+    entry.ready = false;
+    entry.webMessageToken = {};
 }
 
 }  // namespace lwp::players

@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A 已完成；Phase 1 MVP（WebView2 视频壁纸）已跑通** —— 同进程 WebView2 composition hosting 播放本地 MP4，演示动画作兜底；待补暂停策略/配置/性能优化
+> 当前阶段：**阶段 A 已完成；Phase 1 MVP（WebView2 视频壁纸 + JS 事件协议 v1）已跑通** —— 同进程 WebView2 composition hosting 播放本地 MP4，演示动画作兜底；待补暂停策略/配置/性能优化
 
 ---
 
@@ -188,19 +188,39 @@ LiveWallpaper\                   ← 仓库根目录
 | 多屏 | ⏸ 暂缓 | 同前，按 displayIndex 设计但本机无第二屏 |
 | 无视频兜底 | ✅ 通过（无视频） | 临时移走 `video.mp4` 启动：日志“未找到视频壁纸资源…使用演示动画兜底”，挂载成功并运行演示动画；WebView2 环境创建失败路径仅代码检查未实测 |
 
+### 4.9 JS 事件协议 v1（2026-12-17 完成）
+
+- **协议**（JSON 对象，带 `version: 1`；WebView2 JS 桥 `window.chrome.webview`）：
+  - 宿主 → JS（`ICoreWebView2::PostWebMessageAsJson`）：
+    - `{"version":1,"type":"state","paused":true|false}`：暂停/恢复视频
+  - JS → 宿主（`chrome.webview.postMessage` → `add_WebMessageReceived` / `get_WebMessageAsJson`）：
+    - `{"version":1,"type":"ready","video":{"width":..,"height":..,"duration":..,"paused":..}}`：页面 + 视频元数据就绪
+    - `{"version":1,"type":"state","paused":true|false}`：执行指令后的真实状态回传
+    - `{"version":1,"type":"error","message":"..."}`：视频加载/播放错误
+- **实现**：
+  - `assets\wallpapers\demo-video\index.html`：末尾 `<script>` 注册 `chrome.webview.addEventListener('message')`；视频 `loadedmetadata`（或已加载时立即）发送 `ready`；收到宿主 `state` 后调用 `video.pause()/play()` 并回传实际 `paused`；视频 `error` 上报错误码。
+  - `WebPlayer`：`OnControllerCreated` 中注册 `add_WebMessageReceived`（令牌保存在 `DisplayEntry.webMessageToken`，`CloseEntry` 时移除）；`OnWebMessage` 解析 `type` 分发 `ready/state/error`；收到 `ready` 后标记 `entry.ready` 并调用 `SendStateTo` 同步当前 `paused_`；新增 `SetPaused(paused, reason)` 向所有 ready 页面广播 `state`；`paused_` 跨重建保留，新页面 `ready` 时自动同步。
+  - `core\app.cpp`：新增调试热键 `Ctrl+Alt+P`（`kHotkeyTogglePause`）切换 `WebPlayer::SetPaused`，用于无需 UI 即可验证宿主→JS→宿主事件闭环。
+  - 宿主侧 JSON 解析是简化字符串字段提取（`ExtractJsonStringField`，仅支持扁平 `"key":"value"`），等协议复杂化后替换为正式 JSON 库。
+- **验证记录**：
+  - 握手：日志 `JS 事件：display=0 ready（{"version":1,"type":"ready","video":{"width":1920,"height":1080,"duration":10.01001,"paused":true}}）` → `宿主事件：display=0 state paused=false` → `JS 事件：display=0 state（{"version":1,"type":"state","paused":false}）`。
+  - 暂停/恢复：向控制窗口投递 `WM_HOTKEY(id=3)` 后日志完整记录 `收到暂停/恢复热键 Ctrl+Alt+P` → 宿主 `state paused=true` → JS 回传 `state paused=true`；桌面采样区域 1 秒间隔不同像素点数：播放中 480 → 暂停后 **0** → 恢复后 477，证明 JS 正确响应暂停/播放指令。
+  - 重挂状态同步：暂停状态下触发 `Ctrl+Alt+R` 重建，新页面 `ready` 报告 `video.paused=true`，宿主立即下发 `state paused=true`，JS 回传 `state paused=true`，暂停状态保持。
+  - 热键注册：本机本次运行 `Ctrl+Alt+R/P` 注册成功；`Ctrl+Alt+Q` 仍被外部程序占用（1409）。
+
 ---
 
 ## 5. 已知问题 / 待验证清单
 
 - 多显示器（副屏负坐标、不同 DPI、外接屏热插拔）未实测（本机硬件受限，暂缓）。
 - 换系统壁纸已实测通过看门狗修复；以下系统场景尚未人工实测：虚拟桌面切换、关闭“显示桌面图标”（Lively 曾遇到挂载失败）、分辨率/缩放变化、真实锁屏/解锁、真实睡眠/唤醒（仅通过消息注入验证了处理逻辑）。
-- 本机测试时 `Ctrl+Alt+Q/R` 的 `RegisterHotKey` 返回 1409（已被其他进程占用），热键逻辑通过 `WM_HOTKEY` 注入验证；需排查占用程序，或后续把热键做成可配置。
+- 本机测试时 `Ctrl+Alt+Q` 的 `RegisterHotKey` 返回 1409（被其他进程占用）；`Ctrl+Alt+R/P` 注册成功。热键逻辑同时通过 `WM_HOTKEY` 注入验证；后续把热键做成可配置或排查占用程序。
 - 交互壁纸的鼠标输入未做：壁纸在 DefView 之下默认收不到点击；鼠标视差可用光标位置轮询，点击类交互需要额外机制（低级钩子/透明命中层），放到二期。
 - 双显卡（核显 + 独显）适配器选择与功耗未处理，目前用默认适配器。
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
 - WebView2 内存占用偏高（1080p 视频基线约 744MB、GPU 约 19%）；后续按需优化：暂停/隐藏 WebView2、限帧/降分辨率，或与 mpv 后端做占用对比。
-- Phase 1 尚未实现 JS 事件协议（pause/resume、光标、time 等）、视频路径配置/切换、无边框全屏与电池/锁屏暂停策略；当前视频路径固定为 `assets\wallpapers\demo-video\video.mp4`。
+- JS 事件协议 v1 已实现基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JSON 解析为简化字符串提取。视频路径仍固定为 `assets\wallpapers\demo-video\video.mp4`，无配置/切换。
 - WebView2 `ProcessFailed` 目前只回退演示动画，不会自动重建控制器；windowed hosting 未测试；多屏/经典路径未实测。
 - 暂无配置/单实例/托盘/设置界面；已有模块化工程与日志。
 
@@ -299,7 +319,8 @@ LiveWallpaper\                   ← 仓库根目录
 - 构建：CMake + Ninja（单配置 Release），`build.bat` 为统一入口，产物 `build\bin\LiveWallpaper.exe`。
 - 日志：`common\log` 输出到 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，1 MiB 轮转），日志不入库。
 - Phase 1 内容运行时（MVP 决定）：同进程 WebView2 composition hosting（`ICoreWebView2CompositionController` + `put_RootVisualTarget` 挂到 `RenderHost` 创建的 overlay visual；`put_Bounds` 用显示器物理像素；WebView2 自带多进程，播放器拆进程留到后续）。
-- 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到 `assets\wallpapers\demo-video\`；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`；MVP 暂不引入 JS 事件协议。
+- 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到 `assets\wallpapers\demo-video\`；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`。
+- JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键；后续扩展事件仍走同一通道。
 - WebView2 SDK（1.0.4402.50）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1` 和用户自行放置。
 
 ---
@@ -308,5 +329,5 @@ LiveWallpaper\                   ← 仓库根目录
 
 1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层）、`src\players\web\web_player.cpp`（WebView2 composition hosting）、`src\core\app.cpp`（看门狗、事件恢复、WebPlayer 挂载与兜底）；
 2. `cmd /c build.bat` 构建 → 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
-3. 下一步优先级（Phase 1 收尾）：JS/宿主事件桥（ready/pause/resume/cursor/time 等）、视频路径配置与壁纸切换、暂停策略（全屏/电池/锁屏）与性能优化（WebView2 基线 vs mpv），并补测无视频兜底、多屏与系统事件；
+3. 下一步优先级（Phase 1 收尾）：扩展 JS 事件（cursor/time/音频/更多状态）、自动暂停策略（全屏/电池/锁屏）、视频路径配置与壁纸切换、性能优化（WebView2 基线 vs mpv），并补测多屏与系统事件；
 4. 阶段 A 已完成，Phase 1 视频播放核心链路已跑通，仍按路线图向「带操作界面的完整软件」推进。

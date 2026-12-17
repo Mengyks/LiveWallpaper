@@ -46,8 +46,19 @@
 //    DetachAll（宿主重建 / Explorer 重启 / 退出）
 //        → 逐个 CloseEntry：解绑事件、清空 RootVisualTarget、Close 控制器、释放 ComPtr
 //
-//  MVP 阶段只加载本地 index.html + <video>，不包含 JS 消息桥；后续事件协议直接加在
-//  webview 上（postMessage / webMessageReceived）即可。
+//  ---------------------------------------------------------------------------
+//  JS 事件协议 v1（最小可用版本）
+//  ---------------------------------------------------------------------------
+//    宿主 → JS（PostWebMessageAsJson）：
+//      {"version":1,"type":"state","paused":true|false}    暂停/恢复视频
+//    JS → 宿主（WebMessageReceived）：
+//      {"version":1,"type":"ready","video":{...}}          页面+视频元数据就绪
+//      {"version":1,"type":"state","paused":true|false}    执行指令后的真实状态
+//      {"version":1,"type":"error","message":"..."}        视频/播放错误
+//    宿主收到 ready 后会把当前 paused_ 状态同步给该页面（重挂/Explorer 重启后状态不丢）；
+//    宿主调用 SetPaused()（当前由 Ctrl+Alt+P 热键触发）时向所有 ready 页面广播 state。
+//    消息均为扁平 JSON，Host 侧用简单的字符串字段提取（ExtractJsonStringField），
+//    后续协议复杂化时再替换成正式 JSON 解析库。
 // ============================================================================
 
 #pragma once
@@ -60,6 +71,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace lwp::players {
@@ -93,6 +105,11 @@ public:
     // 至少一台显示器已成功加载页面（此时 App 会暂停底层演示动画的 Present）
     bool HasActiveContent() const { return activeCount_ > 0; }
 
+    // 设置暂停/恢复状态并向所有已就绪页面发送 state 事件（reason 只用于日志）。
+    // 状态保存在 paused_ 中：之后新加载/重建的页面在 ready 时自动同步当前状态。
+    void SetPaused(bool paused, std::string_view reason = {});
+    bool IsPaused() const { return paused_; }
+
 private:
     // 每台显示器一条记录（生命周期与对应宿主窗口绑定）
     struct DisplayEntry
@@ -109,8 +126,10 @@ private:
         Microsoft::WRL::ComPtr<ICoreWebView2> webview;               // CoreWebView2 对象
         EventRegistrationToken navToken = {};            // NavigationCompleted 事件订阅令牌
         EventRegistrationToken processFailedToken = {};  // ProcessFailed 事件订阅令牌
+        EventRegistrationToken webMessageToken = {};     // WebMessageReceived（JS 消息）订阅令牌
         bool controllerRequested = false;                // 是否已发起控制器创建（防重复发起）
         bool active = false;                             // 页面是否加载成功（计入 activeCount_）
+        bool ready = false;                              // JS 是否已上报 ready（可接收 state 事件）
     };
 
     // 按显示器下标查找记录（异步回调里不保存裸指针，避免 DetachAll/erase 后悬空）
@@ -123,6 +142,10 @@ private:
     void OnControllerCreated(std::size_t displayIndex, ICoreWebView2CompositionController* comp);
     // 维护 active 状态与 activeCount_（页面成功加载/进程失败/关闭时调用）
     void SetEntryActive(DisplayEntry& entry, bool active);
+    // 处理 JS 通过 chrome.webview.postMessage 发来的 JSON 消息（ready/state/error）
+    void OnWebMessage(std::size_t displayIndex, std::string_view json);
+    // 向单个就绪页面发送当前暂停状态：{"version":1,"type":"state","paused":...}
+    void SendStateTo(DisplayEntry& entry);
     // 关闭并释放一个条目的所有 WebView2 资源
     void CloseEntry(DisplayEntry& entry);
 
@@ -133,6 +156,7 @@ private:
     std::wstring assetDir_;      // 本地壁纸资源目录（映射为 https://wallpaper.local/）
     std::vector<std::unique_ptr<DisplayEntry>> entries_;  // 每台显示器一条
     std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
+    bool paused_ = false;          // 当前暂停状态（跨页面重建保留，页面 ready 时同步）
 };
 
 }  // namespace lwp::players

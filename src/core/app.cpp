@@ -78,8 +78,9 @@ constexpr UINT_PTR kTimerRender = 1;    // 16ms：演示动画渲染
 constexpr UINT_PTR kTimerWatchdog = 2;  // 500ms：巡检/修复/重试
 
 // 热键 ID（WM_HOTKEY 的 wParam）
-constexpr UINT kHotkeyQuit = 1;      // Ctrl+Alt+Q 退出
-constexpr UINT kHotkeyReattach = 2;  // Ctrl+Alt+R 强制重挂
+constexpr UINT kHotkeyQuit = 1;         // Ctrl+Alt+Q 退出
+constexpr UINT kHotkeyReattach = 2;     // Ctrl+Alt+R 强制重挂
+constexpr UINT kHotkeyTogglePause = 3;  // Ctrl+Alt+P 暂停/恢复视频（验证 JS 事件协议）
 
 constexpr UINT kRenderIntervalMs = 16;    // 约 60fps（+ Present 垂直同步节流）
 constexpr UINT kWatchdogIntervalMs = 500; // 每 0.5 秒检查一次
@@ -203,6 +204,10 @@ int App::Run()
     if (!RegisterHotKey(ctrl_, kHotkeyReattach, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R'))
     {
         log::Warn("注册热键 Ctrl+Alt+R 失败：GetLastError={}", GetLastError());
+    }
+    if (!RegisterHotKey(ctrl_, kHotkeyTogglePause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'))
+    {
+        log::Warn("注册热键 Ctrl+Alt+P 失败：GetLastError={}", GetLastError());
     }
 
     // ---- 第 6 步：会话通知（锁屏/解锁事件）----
@@ -577,6 +582,13 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         {
             log::Info("收到重挂热键 Ctrl+Alt+R");
             app->RebuildDesktop();  // 手动测试重建/恢复逻辑
+        }
+        else if (wParam == kHotkeyTogglePause)
+        {
+            // 暂停/恢复视频：状态经 JS 事件协议下发（WebPlayer::SetPaused → JS state 事件）
+            const bool paused = !app->webPlayer_.IsPaused();
+            log::Info("收到暂停/恢复热键 Ctrl+Alt+P → {}", paused ? "暂停" : "恢复");
+            app->webPlayer_.SetPaused(paused, "hotkey");
         }
         return 0;
 

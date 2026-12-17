@@ -9,7 +9,7 @@
     - playsinline：不在独立播放器中弹出，画面留在页面内
     - object-fit: cover：保持视频比例铺满整个屏幕（相当于 CSS 版的“填充/裁切”）
       显示器 2560×1600（16:10）播放 16:9 视频时上下左右按比例裁切，不拉伸变形
-    - 当前阶段不含 JS 事件逻辑（后续再通过 WebView2 postMessage 桥接暂停/光标等事件）
+    - JS 事件协议 v1：见页面末尾 <script>，与宿主 WebPlayer 的 OnWebMessage 配合
 -->
 <html lang="zh-CN">
 <head>
@@ -39,5 +39,90 @@
 <body>
   <!-- 视频源：与 index.html 同目录的 video.mp4（通过虚拟主机映射到本地文件） -->
   <video id="wallpaper" src="video.mp4" autoplay loop muted playsinline preload="auto" disablepictureinpicture></video>
+
+  <script>
+    // =========================================================================
+    // 宿主 ↔ JS 事件协议 v1（最小可用版本）
+    // -------------------------------------------------------------------------
+    // 消息统一是 JSON 对象，带 version 字段方便以后升级协议：
+    //   宿主 → JS：
+    //     { version: 1, type: "state", paused: true/false }   暂停/恢复视频
+    //   JS → 宿主：
+    //     { version: 1, type: "ready", video: { width, height, duration, paused } }
+    //     { version: 1, type: "state", paused: true/false }   执行指令后的真实状态
+    //     { version: 1, type: "error", message: "..." }       视频/播放错误
+    //
+    // WebView2 注入的 JS 桥在 window.chrome.webview 上：
+    //   bridge.addEventListener('message', cb)  收宿主 PostWebMessageAsJson 发来的消息
+    //                                           （event.data 已经是解析好的 JS 对象）
+    //   bridge.postMessage(obj)                 发消息给宿主 WebMessageReceived 事件
+    // =========================================================================
+    (() => {
+      const bridge = window.chrome && window.chrome.webview;
+      if (!bridge) {
+        return;  // 在普通浏览器里直接打开调试时没有 WebView2 桥，跳过即可
+      }
+
+      const video = document.getElementById('wallpaper');
+      let readySent = false;
+
+      function post(message) {
+        bridge.postMessage(message);
+      }
+
+      function sendReady() {
+        if (readySent) {
+          return;
+        }
+        readySent = true;
+        post({
+          version: 1,
+          type: 'ready',
+          video: {
+            width: video.videoWidth,
+            height: video.videoHeight,
+            duration: video.duration,
+            paused: video.paused
+          }
+        });
+      }
+
+      function sendState() {
+        post({ version: 1, type: 'state', paused: video.paused });
+      }
+
+      // 视频元数据就绪 → 告诉宿主“页面准备好了”
+      // （如果脚本执行时元数据已加载过，直接发送，避免错过事件）
+      if (video.readyState >= 1) {
+        sendReady();
+      } else {
+        video.addEventListener('loadedmetadata', sendReady, { once: true });
+      }
+
+      // 视频加载/解码出错 → 上报错误码（宿主日志里能看到）
+      video.addEventListener('error', () => {
+        const code = video.error ? video.error.code : 0;
+        post({ version: 1, type: 'error', message: 'video error ' + code });
+      });
+
+      // 监听宿主指令：目前只有 state（暂停/恢复）
+      bridge.addEventListener('message', (event) => {
+        const message = event.data;
+        if (!message || typeof message !== 'object' || message.type !== 'state') {
+          return;
+        }
+        if (message.paused) {
+          video.pause();
+        } else {
+          const promise = video.play();
+          if (promise && promise.catch) {
+            promise.catch((err) => post({ version: 1, type: 'error', message: String(err) }));
+          }
+        }
+        // 响应宿主：回传指令执行后的真实 paused 状态（用于验证事件链路）
+        sendState();
+      });
+    })();
+  </script>
 </body>
 </html>

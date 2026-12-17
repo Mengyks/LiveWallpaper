@@ -5,7 +5,8 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 当前进度：
 
 - **阶段 A（收口与加固）已完成**：桌面挂载层与 DComp 渲染宿主模块化、CMake + Ninja 构建、最简日志、启动自检/回滚与系统事件恢复。
-- **Phase 1 MVP 已跑通**：同进程 WebView2（composition hosting）加载本地 HTML 页面，通过 `<video autoplay loop muted>` 循环播放本地 MP4 视频壁纸；WebView2 不可用或缺少视频时自动回退到演示动画。JS 事件协议、暂停策略与配置界面尚未实现。
+- **Phase 1 MVP 已跑通**：同进程 WebView2（composition hosting）加载本地 HTML 页面，通过 `<video autoplay loop muted>` 循环播放本地 MP4 视频壁纸；WebView2 不可用或缺少视频时自动回退到演示动画。
+- **JS 事件协议 v1 已接入**：页面 `ready` 上报、宿主 `state`（暂停/恢复）下发、JS 执行后回传 `state`、视频 `error` 上报；`Ctrl+Alt+P` 热键可切换暂停/恢复。完整暂停策略与配置界面尚未实现。
 
 ## 构建
 
@@ -33,6 +34,20 @@ cmd /c build.bat
 |---|---|
 | `Ctrl+Alt+Q` | 退出程序（销毁宿主窗口，桌面恢复原样） |
 | `Ctrl+Alt+R` | 强制重新挂载（验证恢复逻辑） |
+| `Ctrl+Alt+P` | 暂停/恢复视频壁纸（经 JS 事件协议下发 `state` 事件） |
+
+### JS 事件协议 v1（最小可用）
+
+消息均为 JSON 对象，带 `version: 1`；WebView2 的 JS 桥为 `window.chrome.webview`。
+
+| 方向 | 消息 | 含义 |
+|---|---|---|
+| 宿主 → JS | `{"version":1,"type":"state","paused":true\|false}` | 暂停/恢复视频 |
+| JS → 宿主 | `{"version":1,"type":"ready","video":{...}}` | 页面与视频元数据就绪 |
+| JS → 宿主 | `{"version":1,"type":"state","paused":true\|false}` | 执行指令后的真实状态 |
+| JS → 宿主 | `{"version":1,"type":"error","message":"..."}` | 视频/播放错误 |
+
+宿主在收到 `ready` 后会自动同步当前暂停状态，因此重挂/Explorer 重启后暂停状态不会丢失。协议解析目前是简化实现，扩展事件类型前会替换为正式 JSON 库。
 
 日志位于 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）。
 
