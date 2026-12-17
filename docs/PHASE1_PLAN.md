@@ -1,0 +1,224 @@
+# LiveWallpaper Phase 1 后续落地计划（交接报告）
+
+> 更新日期：2026-12-17
+> 基线提交：`8d6d663`（自定义 HTML 壁纸 + JS 事件协议 v1 已跑通）
+> 仓库：https://github.com/Mengyks/LiveWallpaper
+> 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
+
+这份文档固定后续实施顺序。每完成一步，都要更新 [HANDOFF.md](../HANDOFF.md) 的验证记录与已知问题，并提交推送到 GitHub。
+
+---
+
+## 0. 当前基线（已完成，不要回退）
+
+- 桌面挂载层：`DesktopLayer`（`src/host/desktop_layer.{h,cpp}`）—— raised desktop 挂载、z 序看门狗、Explorer 重启恢复、失败回滚。
+- 渲染宿主：`RenderHost`（`src/host/render_host.{h,cpp}`）—— D3D11/DXGI/DComp、每显示器组合交换链、演示动画 visual、WebView2 叠加 visual `overlayVisual`。
+- WebView2 播放器：`WebPlayer`（`src/players/web/web_player.{h,cpp}`）—— 同进程 composition hosting、虚拟主机映射 `https://wallpaper.local/`、`NavigationCompleted`/`ProcessFailed`/`WebMessageReceived`、暂停状态 `paused_`。
+- 内容：
+  - 默认视频壁纸包：`assets/wallpapers/demo-video/`（`index.html` + 本地 `video.mp4`，视频不入库）；
+  - 自定义 HTML：命令行 `--wallpaper <html文件或目录>` 或环境变量 `LWP_WALLPAPER` 覆盖默认包；`test_resource/` 等本地测试资源不入库。
+- JS 事件协议 v1：`ready` / `state`（暂停恢复）/ `error`；`Ctrl+Alt+P` 调试暂停热键；v1 解析是简化字符串字段提取。
+- 日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；构建：`cmd /c build.bat`（CMake + Ninja，WebView2 SDK 由脚本下载且不入库）。
+- 已知限制：无鼠标/键盘输入转发；无系统音频/麦克风；无属性配置与 UI；视频路径固定为 web 页 `<video>`；未做播放器进程隔离；多屏与部分系统事件因本机硬件受限未实测。
+
+---
+
+## 1. 目标架构总览
+
+```
+Core / Host（当前同进程，Step 5 再考虑拆进程）
+ ├─ 桌面与生命周期：DesktopLayer / RenderHost / App 看门狗 / PauseState
+ ├─ PlayerRegistry（按壁纸类型创建 Player）
+ │    ├─ WebPlayer（WebView2 composition hosting，已有）
+ │    ├─ VideoPlayer（mpv 子进程，Step 1b；当前先用 HTML <video> 过渡）
+ │    └─ ScenePlayer（自研 D3D11，后续阶段）
+ ├─ 宿主服务（所有 Player 共享）
+ │    ├─ InputRouter   全局鼠标（后续键盘）捕获 → 命中判断 → 注入 Player
+ │    ├─ AudioBus      WASAPI loopback → FFT → 128 段频谱（约 30Hz）
+ │    ├─ SystemBus     时间、显示器/DPI、电源、全屏/前台、系统媒体信息
+ │    └─ PropertyStore 壁纸属性（用户可调参数）读写与持久化
+ └─ 事件协议：内容侧 JS/API（版本化 JSON，带权限）
+```
+
+两层接口要分清：
+
+1. **宿主侧接口**：壁纸包 manifest + `Player` 抽象 + `HostContext`（显示器、宿主窗口、DComp visual、宿主服务句柄）。
+2. **内容侧接口**：壁纸页面/脚本可使用的原生能力与事件（生命周期、属性、指针、键盘、音频、系统信息），受 manifest 权限约束。
+
+### 壁纸包 `wallpaper.json`（Step 1 落地，字段示意）
+
+| 字段 | 说明 |
+|---|---|
+| `version` | 包格式版本（从 1 开始） |
+| `id` / `title` | 唯一标识 / 展示名 |
+| `type` | `web` / `video` / 后续 `scene` |
+| `entry` | 入口文件：web 为 `index.html`，video 为 `video.mp4` |
+| `thumbnail` | 可选预览图（壁纸库用） |
+| `properties` | 可选用户属性定义（滑块、颜色、下拉、文件等） |
+| `permissions` | 可选权限：`pointer`、`keyboard`、`microphone`、`network`、`system-audio`；默认全部拒绝 |
+| `arguments` | 可选播放参数（如 mpv 参数、循环/静音等） |
+
+---
+
+## 2. 落地顺序（按顺序执行）
+
+### Step 1：壁纸包 + Player 抽象 + 视频播放器
+
+**目标**：把“硬编码 demo-video 路径”升级为“壁纸包 + 播放器注册表”，让 MP4 与 HTML 都通过统一入口接入。
+
+- **1a：壁纸包与接口**
+  - 新增 `WallpaperPackage`：读取 `wallpaper.json`、校验字段、解析入口路径与权限；目录路径作为包根。
+  - 定义 `Player` 抽象 + `PlayerRegistry`：按 `type` 创建播放器；统一生命周期（挂载/卸载/暂停/恢复/重建）与事件入口（输入、音频、系统、属性）。
+  - 把现有 `WebPlayer` 收编为一个 Player 实现；`App::StartWebPlayer` 与 `--wallpaper` 改为“找到壁纸包 → registry 选 Player”。
+  - 保留兜底：包缺失/校验失败/WebView2 失败时回退清屏色演示动画；重建、Explorer 重启、退出清理行为不回归。
+  - 给 `assets/wallpapers/demo-video/` 增加 `wallpaper.json`（`type: web`，入口 `index.html`）。
+- **1b：VideoPlayer（mpv 子进程）**
+  - 在同一个 `Player` 接口下新增 mpv 后端（参考 `HANDOFF.md` 原 Phase 1 方案）：`--wid` 或 libmpv 渲染、`hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`；进程生命周期与 IPC（JSON）自己封装。
+  - `type: video` 包默认走 mpv；`type: web` 包中的 `<video>` 仍然可用。
+  - 评估并记录 mpv 与 WebView2 `<video>` 的 CPU/GPU/内存基线（当前 WebView2 1080p 基线约 744MB、GPU 约 19%、硬解已生效），在文档中给出默认选择依据。
+
+**涉及**：`src/players/`、`src/core/app.cpp`、`assets/wallpapers/`、`CMakeLists.txt`、`README.md`、`HANDOFF.md`。
+
+**验收标准**
+- [ ] 默认 `demo-video` 包正常加载；`black-hole.html` 作为 web 包正常加载（通过 manifest 或 `--wallpaper` 指定目录/文件）。
+- [ ] `wallpaper.json` 缺失或校验失败时日志明确、回退演示动画，不崩溃。
+- [ ] `type: video` 的 MP4 包可通过 mpv 循环播放并支持暂停/恢复。
+- [ ] 强制重挂、Explorer 重启、退出清理、`--wallpaper` 自定义 HTML、无视频兜底全部回归通过。
+- [ ] Player 接口与 manifest 格式有中文注释和文档，便于新增第三种播放器。
+
+**风险/注意**：mpv 进程的窗口挂载与 DComp/WebView2 叠加关系要先做最小验证；若 `--wid` 在当前 raised desktop 宿主窗口下不可行，评估 libmpv render API 或独立交换链回传，避免破坏已有挂载层。
+
+---
+
+### Step 2：InputRouter —— 鼠标交互转发（先鼠标）
+
+**目标**：让壁纸页面像正常网页一样响应鼠标移动、悬停、点击、滚轮、拖拽（如 `black-hole.html` 的光斑与控制面板按钮）。
+
+- 新增 `InputRouter` 宿主服务：使用 RawInput（`RIDEV_INPUTSINK`）或低级鼠标钩子捕获全局鼠标事件（Lively 用 RawInput；也可参考 as-wallpaper 等库）。
+- 命中与过滤规则：
+  - 只在光标位于桌面区域且对应壁纸可见/激活时转发（用 `WindowFromPoint` + 顶层窗口判断，避免在普通应用窗口上点击时误触发壁纸）；
+  - 桌面图标冲突策略：用图标 ListView 命中测试（`LVM_HITTEST`）或可配置开关决定“点在图标上是否同时转发给壁纸”；
+  - 暂停状态（`PauseState`）下不转发输入（与 Wallpaper Engine 暂停语义一致）。
+- 坐标换算：屏幕坐标 → 显示器局部物理像素坐标（按 per-monitor / span / duplicate 布局设计，当前单屏实测）。
+- 注入 WebView2：调用 `ICoreWebView2CompositionController::SendMouseInput`（MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE），并按需处理 `CursorChanged`；输入移动做速率限制，按下/抬起/滚轮不丢。
+- `Player` 接口预留 `OnInput(const InputEvent&)`，后续 mpv/scene 播放器可响应或忽略。
+
+**验收标准**
+- [ ] `black-hole.html`：鼠标移动时 `pointermove` 光斑跟随；右侧控制面板按钮、滑块可通过鼠标点击/拖动响应。
+- [ ] 在普通应用窗口（浏览器、编辑器等）上操作时不会误触发壁纸点击。
+- [ ] 点击桌面图标时行为符合选定的图标冲突策略（不破坏图标正常选中/双击）。
+- [ ] 暂停（`Ctrl+Alt+P`）后壁纸不再接收鼠标事件；恢复后继续。
+- [ ] 重挂/Explorer 重启后输入转发自动恢复；不产生明显 CPU 占用或日志刷屏。
+- [ ] 多屏坐标换算逻辑写完并注释，本机硬件受限时在文档中注明待实测。
+
+---
+
+### Step 3：AudioBus + SystemBus + 协议 v2（音频/系统/属性/暂停规则）
+
+**目标**：把“内容能感知系统”做成宿主服务与统一事件协议，支持音乐可视化、系统状态、用户可调属性，以及自动暂停规则。
+
+- **AudioBus（系统音频频谱）**：
+  - 独立采集线程：WASAPI loopback（`AUDCLNT_STREAMFLAGS_LOOPBACK`）抓默认输出设备 → 降混/重采样 → 窗口函数（如 Hann）+ FFT（1024/2048 点）→ 128 个对数频段（约 20Hz–16kHz）归一化到 [0,1]；约 30Hz 推给需要 `system-audio` 权限的页面。
+  - 参考 Lively `--audio`（128 数组）、Wallpaper Engine（左右各 64 段、30Hz）、Sucrose（WASAPI loopback + 128 段对数频谱）。
+  - 注意：WASAPI 独占模式不会经过 loopback；默认设备切换要能重建采集。
+- **SystemBus / MediaBus**：
+  - 时间、显示器/DPI 变化、电池/电源状态、全屏/前台应用检测、会话锁屏；系统媒体信息（GSMTC：标题/艺术家/缩略图）后续接入。
+  - 暂停原因汇总到 `PauseState`（用户、全屏应用、电池、锁屏、远程桌面），任一原因存在即暂停；自动暂停规则在此步落地（先用规则检测 + 手动热键验证）。
+- **PropertyStore + 属性协议**：
+  - 读取壁纸包 `properties` 定义与当前值，持久化到 `%APPDATA%\LiveWallpaper\settings.json`（暂不做 UI，可先手改文件验证）；
+  - 宿主→JS 的 `properties` 事件（初始化与变更通知），对应 Lively `livelyPropertyListener` / WE `applyUserProperties` 思路。
+- **JS 协议 v2**：
+  - 带 `version`、命名空间与权限检查的消息格式（如 `state`/`properties`/`audio`/`system`/`media`/`pointer`/`key`）；宿主侧换正式 JSON 解析库（替代 v1 的简化字符串提取）。
+  - 可选：增加 Wallpaper Engine（`wallpaperPropertyListener`、`wallpaperRegisterAudioListener`）与 Lively（`livelyAudioListener`、`livelyPropertyListener`）兼容适配脚本，方便复用现有壁纸（可后移到生态阶段）。
+
+**验收标准**
+- [ ] 一个简单音频可视化 HTML 能收到约 30Hz 的 128 段 `audio` 数据并随系统播放音乐变化；静音时为接近 0；采集线程不卡主线程。
+- [ ] 全屏应用/电池/锁屏/手动热键等暂停原因能正确聚合，壁纸与音乐可视化同步暂停/恢复。
+- [ ] 修改属性值后壁纸实时收到 `properties` 事件，重启后保持。
+- [ ] 协议 v2 使用正式 JSON 解析，未知消息/非法消息不会崩溃。
+- [ ] 更新 README/HANDOFF 的协议文档与事件说明。
+
+---
+
+### Step 4：键盘与麦克风（权限模型）
+
+**目标**：在可控、可授权的前提下支持键盘交互与麦克风输入。
+
+- **权限模型**：manifest `permissions` 生效；默认拒绝；宿主日志记录授权来源（不记录按键内容/音频内容）；为后续设置 UI 保留开关接口。
+- **麦克风**：
+  - 首选页面直接用 `navigator.mediaDevices.getUserMedia({ audio: true })`；宿主在 WebView2 `PermissionRequested` 事件中只对 `https://wallpaper.local/` 来源 + manifest 有 `microphone` 权限时返回允许（`Handled=true`），其余拒绝；提示依赖 Windows 隐私设置“允许桌面应用访问麦克风”。
+  - 如果后续需要统一频谱管线，可再评估宿主 WASAPI capture + 事件分发。
+- **键盘**：
+  - WebView2 composition hosting 没有 `SendKeyboardInput`：可选项为“焦点路线”（不适合壁纸，会抢焦点）或“全局捕获 + 注入”（JS 事件桥合成 `KeyboardEvent` / CDP `Input.dispatchKeyEvent`）。
+  - 采用后者且严格限制：仅 `keyboard` 权限 + 桌面处于激活状态时捕获；不拦截系统快捷键/输入法/组合键（Alt+Tab、Win、Ctrl+Alt+Del 等）；只在桌面激活期间工作；不做任何按键日志；默认关闭。
+  - 处理多语言/输入法与 keydown/keyup 语义，明确键盘交互只针对 opt-in 壁纸。
+
+**验收标准**
+- [ ] 带麦克风权限的测试页能弹出/获得麦克风并随声音可视化；未声明权限或非虚拟主机来源一律拒绝；关闭 Windows 麦克风权限时日志给出可理解错误。
+- [ ] 带键盘权限的测试页能在桌面激活时收到键盘事件（可映射到画面变化）；在其他应用输入/焦点不在桌面时不会收到。
+- [ ] 无权限壁纸无法触发鼠标外输入；安全测试（外链导航、弹窗、下载、mic 请求）默认被拒绝。
+
+---
+
+### Step 5：多进程、操作界面与生态
+
+**目标**：把“接口化”推进到产品形态：UI 独立进程、播放器隔离、壁纸库与包导入导出。
+
+- **UI 进程**：托盘、壁纸库、属性编辑、规则/暂停设置、热键配置；核心服务与 UI 通过命名管道/本地 IPC（JSON 或 gRPC 风格）通信；UI 崩溃不影响壁纸播放。
+- **播放器进程隔离**（参考 Lively 模式）：
+  - 核心服务管理桌面挂载/z 序/显示器/看门狗/输入/音频/暂停规则；
+  - 每个壁纸实例一个 Player 子进程（WebView2/mpv），子进程创建窗口并渲染，通过 stdout/命名管道 JSON 把 HWND 交给核心挂载；输入/音频/属性/暂停经 IPC 下发；
+  - 单个播放器崩溃只影响该壁纸，核心自动重启/回退。
+  - 注意：当前同进程方案已经可工作，拆分应在 Step 1–4 接口稳定后再做。
+- **壁纸库与打包**：壁纸导入/导出（文件夹/zip）、缩略图、收藏；可选兼容 Lively/WE 包格式适配器。
+- **设置/自启动/单实例**：HKCU Run、单实例互斥量、日志导出等 Phase 4 内容可逐步并入。
+
+**验收标准**
+- [ ] UI 独立进程可启停壁纸、切换壁纸包、修改属性并实时生效。
+- [ ] 杀掉播放器子进程后核心能检测到并恢复/回退演示动画，其他显示器不受影响。
+- [ ] 壁纸库支持导入本地包并持久化；重启软件恢复上次壁纸。
+- [ ] 多显示器与系统事件（锁屏/解锁、睡眠唤醒、分辨率变化、虚拟桌面、关闭桌面图标）在可用硬件上补测并记录。
+
+---
+
+## 3. 跨步骤约定（每次都要遵守）
+
+- 构建：`cmd /c build.bat`（VS Build Tools + CMake/Ninja + WebView2 SDK 1.0.4402.50 自动下载）；产物 `build\bin\LiveWallpaper.exe`。
+- 日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；新功能的关键节点、失败原因、重试节流都要写日志；日志文件不入库。
+- 兜底原则：任何新 Player/服务失败都不能弄坏桌面——回退演示动画或关闭对应功能；桌面挂载失败由看门狗重试；退出必须恢复 `DefView + WorkerW` 结构。
+- 安全原则：任意第三方 HTML 视为不可信；虚拟主机仅映射壁纸包目录；默认拒绝新窗口/外部导航/文件选择/麦克风；权限来自 manifest 并可在未来 UI 中关闭；不记录用户按键或麦克风内容。
+- 公开仓库脱敏：不提交个人账号、私人邮箱、本机用户目录路径；`third_party/`、`build/`、`.vscode/c_cpp_properties.json`、`assets/wallpapers/**/*.mp4|webm`、`/test_resource/` 均不入库；提交作者使用 GitHub noreply 邮箱。
+- 本机验证方式：日志（UTF-8）+ Win+D 截图/像素采样 + `WM_HOTKEY` 注入（本机 `Ctrl+Alt+Q` 被外部程序占用返回 1409，其余热键通常可用）；不擅自做真实锁屏/睡眠/改分辨率测试；多屏因硬件受限暂缓。
+- 每一步完成后：更新 HANDOFF.md（已完成内容、验证记录、已知问题、路线图勾选）、README.md（对外用法）、必要时补充代码中文注释；做脱敏扫描；`git commit` 并 `git push origin main`。
+
+---
+
+## 4. 风险与待决策点
+
+1. **输入捕获方案**：RawInput（异步、不依赖前台，Lively 做法）vs 低级鼠标/键盘钩子（实现简单但回调必须极快，且系统可能静默移除）。建议鼠标先 RawInput；键盘用低级钩子/RawInput + 严格门控。
+2. **桌面图标冲突策略**：点击图标时是否同时转发给壁纸；需要 LVM_HITTEST 判断图标区域，做成可配置项。
+3. **键盘注入方式**：JS 事件桥合成 `KeyboardEvent`（不依赖页面键盘实现）vs CDP `Input.dispatchKeyEvent`（更接近真实浏览器输入但需要 DevTools 协议）；先做 opt-in 的最小事件桥并明确不支持完整浏览器快捷键。
+4. **视频后端**：HTML `<video>`（实现简单、与 Web API/JS 统一、内存偏高）vs mpv 子进程（低占用、编码广、需要 IPC/窗口集成）；Step 1 同时保留两者，按基线决定默认后端。
+5. **进程拆分时机**：接口稳定前保持同进程（WebView2 已自带多进程与 `ProcessFailed`）；引入第三方壁纸库/UI 前再按 Lively 模式拆播放器进程。
+6. **音频采集**：系统音频只能宿主 WASAPI loopback；麦克风优先标准 `getUserMedia` + WebView2 权限事件；是否统一成宿主采集取决于后续性能/权限体验。
+7. **包兼容**：是否兼容 Wallpaper Engine / Lively 的包与 JS API；建议先定义自己的 `wallpaper.json` + v2 协议，再加导入/兼容适配器。
+
+---
+
+## 5. 参考方案与资料
+
+- Lively Wallpaper：https://github.com/rocksdanister/lively
+  - API 索引：https://github.com/rocksdanister/lively/wiki/API
+  - Web Guide IV（属性/交互）：https://github.com/rocksdanister/lively/wiki/Web-Guide-IV-:-Interaction
+  - Web Guide V（音频/媒体/系统数据）：https://github.com/rocksdanister/lively/wiki/Web-Guide-V-:-System-Data
+  - 输入转发与桌面层参考：`WinDesktopCore.cs`（仓库内 `src/Lively/Lively/Core/WinDesktopCore.cs`）
+- Wallpaper Engine Web 壁纸文档：
+  - 总览：https://docs.wallpaperengine.io/en/web/overview.html
+  - `wallpaperPropertyListener`：https://docs.wallpaperengine.io/en/web/api/propertylistener.html
+- Sucrose（类型 × 引擎矩阵、系统音频 API）：https://github.com/Taiizor/Sucrose
+  - 音频 API：https://github.com/Taiizor/Sucrose/wiki/Create-Audio-API
+- WebView2：
+  - Composition Controller（`SendMouseInput` / `RootVisualTarget` / 光标）：https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2compositioncontroller
+  - 权限事件：https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2permissionrequestedeventargs
+- 系统音频采集：WASAPI Loopback Recording：https://learn.microsoft.com/en-us/windows/win32/coreaudio/loopback-recording
+- 通用窗口挂载与输入转发参考：https://github.com/thembalawi/as-wallpaper

@@ -37,6 +37,7 @@
 LiveWallpaper\                   ← 仓库根目录
 ├─ HANDOFF.md                     ← 本文件
 ├─ README.md                      ← 项目简介与构建说明
+├─ docs\PHASE1_PLAN.md            ← Phase 1 后续落地顺序（接口/输入/音频/协议/多进程）
 ├─ CMakeLists.txt                 ← CMake 构建定义（C++20，WIN32 可执行文件）
 ├─ build.bat                      ← 构建脚本（vcvars + CMake/Ninja，Release）
 ├─ .gitignore                     ← 忽略构建产物、本机配置、third_party、本地视频
@@ -255,7 +256,7 @@ LiveWallpaper\                   ← 仓库根目录
 
 目标：本地视频文件循环播放为桌面壁纸，低占用、能暂停、重启可恢复。
 
-> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4 循环播放与宿主重建恢复（见 4.7/4.8）；JS 事件协议、暂停策略、配置/UI 待补。libmpv 作为低占用/广编码的备选后端保留，待与 WebView2 基线对比后决定是否接入。
+> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**后续落地顺序已整理为独立交接报告：[docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)，按其中 Step 1~5 执行**（壁纸包 + Player 抽象 + mpv → InputRouter 鼠标 → AudioBus/SystemBus/协议 v2 → 键盘/麦克风权限 → 多进程与 UI）。libmpv 作为低占用/广编码后端保留，待与 WebView2 基线对比后决定默认后端。
 
 - **视频播放选型**（MVP 已先落地 WebView2 + `<video>`；以下为后续优化/备选方向）：
   1. **libmpv 子进程 + 自有窗口**（低占用/广编码优化后端）：独立进程，mpv 通过 `--wid=<hwnd>` 直接渲染到宿主窗口；IPC 用命名管道或 stdin/stdout JSON；关注参数 `hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`。注意 mpv 官方构建是 GPL，闭源分发需评估或自建 LGPL 构建。
@@ -345,4 +346,4 @@ LiveWallpaper\                   ← 仓库根目录
 1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层）、`src\players\web\web_player.cpp`（WebView2 composition hosting）、`src\core\app.cpp`（看门狗、事件恢复、WebPlayer 挂载与兜底）；
 2. `cmd /c build.bat` 构建 → 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
 3. 下一步优先级（Phase 1 收尾）：扩展 JS 事件（cursor/time/音频/更多状态）、自动暂停策略（全屏/电池/锁屏）、视频路径配置与壁纸切换、性能优化（WebView2 基线 vs mpv），并补测多屏与系统事件；
-4. 阶段 A 已完成，Phase 1 视频播放核心链路已跑通，仍按路线图向「带操作界面的完整软件」推进。
+4. 阶段 A 已完成，Phase 1 视频播放 / JS 事件协议 v1 / 自定义 HTML 已跑通；后续严格按 `docs/PHASE1_PLAN.md` 的 Step 1~5 顺序推进（每步更新本文档验证记录、脱敏后 commit + push）。

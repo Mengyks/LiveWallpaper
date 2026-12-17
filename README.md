@@ -79,4 +79,4 @@ assets\       壁纸资源（demo-video 的 HTML 页面；本地视频不入库�
 scripts\      开发辅助脚本（下载 WebView2 SDK）
 ```
 
-详细架构、踩坑记录、验证记录与路线图见 [HANDOFF.md](HANDOFF.md)。
+详细架构、踩坑记录、验证记录与路线图见 [HANDOFF.md](HANDOFF.md)；Phase 1 后续落地顺序（壁纸包/Player 接口/输入/音频/协议/多进程）见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)。
