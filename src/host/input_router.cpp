@@ -21,6 +21,7 @@
 
 #include <commctrl.h>  // LVM_HITTEST / LVHITTESTINFO
 
+#include <algorithm>
 #include <cstddef>  // offsetof
 
 #include <cstring>
@@ -121,6 +122,8 @@ bool InputRouter::Start(HWND notifyWindow)
     started_ = true;
     log::Info("InputRouter：RawInput 鼠标已注册（hwnd=0x{:X}，图标上转发={}，详细日志={}）",
               reinterpret_cast<uintptr_t>(notifyWindow), forwardOverIcons_, verboseLog_);
+    // 如果键盘权限在 Start 之前已经开启，这里补注册键盘设备
+    UpdateKeyboardDeviceRegistration();
     return true;
 }
 
@@ -129,19 +132,28 @@ void InputRouter::Stop()
     if (started_ && notifyWindow_)
     {
         // RIDEV_REMOVE + hwndTarget=NULL 注销之前注册的设备（尽力而为）
-        RAWINPUTDEVICE device = {};
-        device.usUsagePage = 0x01;
-        device.usUsage = 0x02;
-        device.dwFlags = RIDEV_REMOVE;
-        device.hwndTarget = nullptr;
-        RegisterRawInputDevices(&device, 1, sizeof(device));
-        log::Info("InputRouter：RawInput 鼠标已注销");
+        RAWINPUTDEVICE devices[2] = {};
+        devices[0].usUsagePage = 0x01;
+        devices[0].usUsage = 0x02;  // Mouse
+        devices[0].dwFlags = RIDEV_REMOVE;
+        devices[0].hwndTarget = nullptr;
+        devices[1].usUsagePage = 0x01;
+        devices[1].usUsage = 0x06;  // Keyboard
+        devices[1].dwFlags = RIDEV_REMOVE;
+        devices[1].hwndTarget = nullptr;
+        RegisterRawInputDevices(devices, keyboardDeviceRegistered_ ? 2 : 1, sizeof(RAWINPUTDEVICE));
+        log::Info("InputRouter：RawInput 设备已注销");
     }
     started_ = false;
     notifyWindow_ = nullptr;
+    keyboardEnabled_ = false;
+    keyboardDeviceRegistered_ = false;
     pendingMove_ = false;
     insideDisplay_ = -1;
     leftDown_ = rightDown_ = middleDown_ = false;
+    shiftDown_ = ctrlDown_ = altDown_ = winDown_ = false;
+    heldKeys_.clear();
+    suppressedKeys_.clear();
     ReleaseIconHitTest();
 }
 
@@ -153,10 +165,17 @@ void InputRouter::SetMonitors(const std::vector<RECT>& monitors)
 
 void InputRouter::SetPlayer(players::Player* player)
 {
-    if (player_ != player && insideDisplay_ >= 0)
+    if (player_ != player)
     {
-        // 播放器切换/释放前先让旧页面收到 LEAVE（此时 player_ 仍指向旧播放器）
-        LeaveIfInside("播放器切换");
+        if (insideDisplay_ >= 0)
+        {
+            // 播放器切换/释放前先让旧页面收到 LEAVE（此时 player_ 仍指向旧播放器）
+            LeaveIfInside("播放器切换");
+        }
+        if (!heldKeys_.empty())
+        {
+            ReleaseHeldKeys("播放器切换");
+        }
     }
     player_ = player;
     if (!player_)
@@ -167,12 +186,78 @@ void InputRouter::SetPlayer(players::Player* player)
 
 void InputRouter::Reset()
 {
-    // 宿主重建/播放器切换时调用：页面马上会被卸载，不发送 LEAVE，只清本地状态
+    // 宿主重建/播放器切换时调用：页面马上会被卸载，不发送 LEAVE/KeyUp，只清本地状态
     pendingMove_ = false;
     insideDisplay_ = -1;
     leftDown_ = rightDown_ = middleDown_ = false;
     monitors_.clear();
+    // 键盘：清空按下记录与修饰键状态（RawInput 设备保持注册，重建后继续工作）
+    heldKeys_.clear();
+    suppressedKeys_.clear();
+    shiftDown_ = ctrlDown_ = altDown_ = winDown_ = false;
     ReleaseIconHitTest();
+}
+
+void InputRouter::SetKeyboardEnabled(bool enabled)
+{
+    if (keyboardEnabled_ == enabled)
+    {
+        return;
+    }
+    if (!enabled)
+    {
+        ReleaseHeldKeys("键盘权限已关闭");
+        keyboardEnabled_ = false;
+        UpdateKeyboardDeviceRegistration();
+        log::Info("InputRouter：键盘输入已关闭（未授予 keyboard 权限，默认拒绝）");
+        return;
+    }
+    keyboardEnabled_ = true;
+    UpdateKeyboardDeviceRegistration();
+    if (keyboardEnabled_)
+    {
+        log::Info("InputRouter：键盘输入已启用（授权来源：wallpaper.json permissions 含 keyboard）；"
+                  "仅桌面激活时转发，不记录按键内容");
+    }
+}
+
+void InputRouter::UpdateKeyboardDeviceRegistration()
+{
+    if (!started_ || !notifyWindow_)
+    {
+        return;
+    }
+    RAWINPUTDEVICE device = {};
+    device.usUsagePage = 0x01;
+    device.usUsage = 0x06;  // Keyboard
+    if (keyboardEnabled_)
+    {
+        if (keyboardDeviceRegistered_)
+        {
+            return;
+        }
+        device.dwFlags = RIDEV_INPUTSINK;  // 被动接收，不拦截/不消耗按键
+        device.hwndTarget = notifyWindow_;
+        if (RegisterRawInputDevices(&device, 1, sizeof(device)))
+        {
+            keyboardDeviceRegistered_ = true;
+        }
+        else
+        {
+            log::Warn("InputRouter：注册 RawInput 键盘设备失败：GetLastError={}（键盘交互不可用）",
+                      GetLastError());
+            keyboardEnabled_ = false;
+        }
+        return;
+    }
+    if (!keyboardDeviceRegistered_)
+    {
+        return;
+    }
+    device.dwFlags = RIDEV_REMOVE;
+    device.hwndTarget = nullptr;
+    RegisterRawInputDevices(&device, 1, sizeof(device));
+    keyboardDeviceRegistered_ = false;
 }
 
 void InputRouter::OnRawInput(HRAWINPUT rawInput)
@@ -196,11 +281,14 @@ void InputRouter::OnRawInput(HRAWINPUT rawInput)
     {
         return;
     }
-    if (raw.header.dwType != RIM_TYPEMOUSE)
+    if (raw.header.dwType == RIM_TYPEMOUSE)
     {
-        return;
+        HandleRawMouse(raw.data.mouse);
     }
-    HandleRawMouse(raw.data.mouse);
+    else if (raw.header.dwType == RIM_TYPEKEYBOARD)
+    {
+        HandleRawKeyboard(raw.data.keyboard);
+    }
 }
 
 void InputRouter::HandleRawMouse(const RAWMOUSE& mouse)
@@ -388,6 +476,16 @@ void InputRouter::Tick()
             LeaveIfInside("切换显示器");
         }
     }
+
+    // 3) 键盘：暂停/切走桌面/权限关闭时给已按下的键补发 KeyUp（避免页面认为按键卡住）
+    if (keyboardEnabled_ && !heldKeys_.empty())
+    {
+        std::string_view keyboardReason;
+        if (!CanForwardKeyboard(keyboardReason))
+        {
+            ReleaseHeldKeys(keyboardReason);
+        }
+    }
 }
 
 bool InputRouter::CheckBasicForwardable(POINT screenPoint, int& displayIndex,
@@ -399,9 +497,9 @@ bool InputRouter::CheckBasicForwardable(POINT screenPoint, int& displayIndex,
         reason = "没有启用的播放器";
         return false;
     }
-    if (!player_->AcceptsInput())
+    if (!player_->AcceptsPointer())
     {
-        reason = "当前播放器不接收输入";
+        reason = "未授予 pointer 权限或当前播放器不接收指针输入";
         return false;
     }
     if (player_->IsPaused())
@@ -663,6 +761,216 @@ void InputRouter::LeaveIfInside(std::string_view reason)
         player_->OnInput(event);
     }
     log::Info("InputRouter：停止向显示器 {} 转发鼠标（原因：{}）", oldDisplay, reason);
+}
+
+void InputRouter::HandleRawKeyboard(const RAWKEYBOARD& keyboard)
+{
+    if (!started_ || !keyboardEnabled_)
+    {
+        return;
+    }
+    const std::uint32_t vk = keyboard.VKey;
+    if (vk == 0 || vk == 0xFF)
+    {
+        return;  // 无效/假键
+    }
+    const bool isDown = (keyboard.Flags & RI_KEY_BREAK) == 0;  // RI_KEY_BREAK 置位表示抬起
+    const bool extended = (keyboard.Flags & RI_KEY_E0) != 0;
+    const std::uint32_t scanCode = keyboard.MakeCode & 0xFFu;
+    const std::uint32_t keyId = (vk << 16) | (scanCode & 0xFFu) | (extended ? 0x100u : 0u);
+
+    // 1) 修饰键/系统键真实状态：无论是否转发都要跟踪（全局 RawInput 旁路捕获）
+    switch (vk)
+    {
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT:
+        shiftDown_ = isDown;
+        break;
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL:
+        ctrlDown_ = isDown;
+        break;
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU:
+        altDown_ = isDown;
+        break;
+    case VK_LWIN:
+    case VK_RWIN:
+        winDown_ = isDown;
+        break;
+    default:
+        break;
+    }
+
+    auto suppress = [this, keyId](bool down) {
+        const auto it = std::find(suppressedKeys_.begin(), suppressedKeys_.end(), keyId);
+        if (down)
+        {
+            if (it == suppressedKeys_.end())
+            {
+                suppressedKeys_.push_back(keyId);
+            }
+        }
+        else if (it != suppressedKeys_.end())
+        {
+            suppressedKeys_.erase(it);
+        }
+    };
+
+    // 2) 过滤系统键/输入法/组合键（被动捕获，不拦截系统输入）：
+    //    Win 键与 Win 组合、Alt+Tab / Alt+F4 / Alt+Esc、Ctrl+Shift+Esc、
+    //    VK_PROCESSKEY（IME 正在处理）/VK_PACKET。
+    const bool isWinKey = vk == VK_LWIN || vk == VK_RWIN;
+    const bool isSystemShortcut = (vk == VK_TAB && altDown_) ||
+                                  (vk == VK_F4 && altDown_) ||
+                                  (vk == VK_ESCAPE && altDown_) ||
+                                  (vk == VK_ESCAPE && ctrlDown_ && shiftDown_);
+    if (vk == VK_PROCESSKEY || vk == VK_PACKET || isWinKey || winDown_ || isSystemShortcut)
+    {
+        suppress(isDown);
+        return;
+    }
+
+    // 之前按下被过滤的键：它的抬起也忽略（保持成对）
+    if (!isDown &&
+        std::find(suppressedKeys_.begin(), suppressedKeys_.end(), keyId) != suppressedKeys_.end())
+    {
+        suppress(false);
+        return;
+    }
+
+    // 3) 仅在授予 keyboard 权限、桌面激活（前台是桌面）、播放器可交互且未暂停时转发
+    std::string_view reason;
+    if (!CanForwardKeyboard(reason))
+    {
+        if (isDown)
+        {
+            suppress(true);  // 在其他窗口/暂停期间按下的键：不转发，抬起也忽略
+        }
+        return;
+    }
+
+    // 4) 维护按下中的键（repeat 判定 + 退出转发时补发 KeyUp）
+    bool repeat = false;
+    if (isDown)
+    {
+        const bool alreadyHeld = std::any_of(
+            heldKeys_.begin(), heldKeys_.end(),
+            [keyId](const HeldKey& key) { return key.id == keyId; });
+        if (alreadyHeld)
+        {
+            repeat = true;
+        }
+        else
+        {
+            heldKeys_.push_back(HeldKey{keyId, vk, scanCode, extended});
+        }
+    }
+    else
+    {
+        const auto it = std::find_if(
+            heldKeys_.begin(), heldKeys_.end(),
+            [keyId](const HeldKey& key) { return key.id == keyId; });
+        if (it == heldKeys_.end())
+        {
+            return;  // 没转发过按下（例如在桌面未激活时按下），不发孤儿 KeyUp
+        }
+        heldKeys_.erase(it);
+    }
+
+    // 5) 转发给播放器（安全要求：不记录任何按键内容日志）
+    players::InputEvent event;
+    event.type = isDown ? players::InputEvent::Type::KeyDown : players::InputEvent::Type::KeyUp;
+    event.keyCode = vk;
+    event.scanCode = scanCode;
+    event.extended = extended;
+    event.repeat = repeat;
+    event.modifiers = 0;
+    if (shiftDown_) event.modifiers |= players::input_flags::kModifierShift;
+    if (ctrlDown_) event.modifiers |= players::input_flags::kModifierCtrl;
+    if (altDown_) event.modifiers |= players::input_flags::kModifierAlt;
+    if (player_)
+    {
+        player_->OnInput(event);
+    }
+}
+
+bool InputRouter::CanForwardKeyboard(std::string_view& reason) const
+{
+    if (!keyboardEnabled_)
+    {
+        reason = "未授予 keyboard 权限";
+        return false;
+    }
+    if (!player_)
+    {
+        reason = "没有启用的播放器";
+        return false;
+    }
+    if (!player_->AcceptsKeyboard())
+    {
+        reason = "当前壁纸未授予 keyboard 权限或播放器不接收键盘输入";
+        return false;
+    }
+    if (player_->IsPaused())
+    {
+        reason = "壁纸已暂停";
+        return false;
+    }
+    if (!IsDesktopForeground())
+    {
+        reason = "桌面未激活（前台不是桌面）";
+        return false;
+    }
+    return true;
+}
+
+bool InputRouter::IsDesktopForeground()
+{
+    // 仅当桌面本身是前台窗口（Progman/WorkerW：点击桌面、Win+D 等）才视为“桌面激活”；
+    // 普通应用窗口/输入框有焦点时不转发键盘，避免把按键注入到壁纸页面。
+    HWND foreground = GetForegroundWindow();
+    if (!foreground)
+    {
+        return false;
+    }
+    wchar_t className[64] = {};
+    if (GetClassNameW(foreground, className, 64) == 0)
+    {
+        return false;
+    }
+    return wcscmp(className, L"Progman") == 0 || _wcsicmp(className, L"WorkerW") == 0;
+}
+
+void InputRouter::ReleaseHeldKeys(std::string_view)
+{
+    if (heldKeys_.empty())
+    {
+        return;
+    }
+    std::uint32_t modifiers = 0;
+    if (shiftDown_) modifiers |= players::input_flags::kModifierShift;
+    if (ctrlDown_) modifiers |= players::input_flags::kModifierCtrl;
+    if (altDown_) modifiers |= players::input_flags::kModifierAlt;
+    if (player_)
+    {
+        // 为之前转发过按下的键补发 KeyUp，避免页面认为按键一直按着
+        for (const HeldKey& key : heldKeys_)
+        {
+            players::InputEvent event;
+            event.type = players::InputEvent::Type::KeyUp;
+            event.keyCode = key.vk;
+            event.scanCode = key.scanCode;
+            event.extended = key.extended;
+            event.repeat = false;
+            event.modifiers = modifiers;
+            player_->OnInput(event);
+        }
+    }
+    heldKeys_.clear();
 }
 
 void InputRouter::UpdateButtonStatesOnly(WORD buttonFlags)

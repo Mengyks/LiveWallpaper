@@ -67,8 +67,8 @@ struct InputEvent
         MouseDown,
         MouseUp,
         Wheel,
-        KeyDown,  // 键盘事件（Step 4 使用）
-        KeyUp,    // 键盘事件（Step 4 使用）
+        KeyDown,  // 键盘按下（Step 4）
+        KeyUp,    // 键盘抬起（Step 4）
         Leave     // 光标离开壁纸/暂停/被图标或窗口挡住：页面应结束悬停
     };
 
@@ -80,7 +80,10 @@ struct InputEvent
     float y = 0.0f;
     std::uint32_t mouseButtons = 0;  // 事件发生时按下的鼠标键（input_flags::kMouseButton*）
     std::uint32_t modifiers = 0;     // Shift/Ctrl/Alt（input_flags::kModifier*）
-    std::uint32_t keyCode = 0;       // 虚拟键码（键盘事件用）
+    std::uint32_t keyCode = 0;       // 虚拟键码 VK_*（键盘事件）
+    std::uint32_t scanCode = 0;      // 物理扫描码（键盘事件；DOM code 映射用）
+    bool extended = false;           // 键盘扩展键（右 Ctrl/Alt、方向键等）
+    bool repeat = false;             // 键盘自动重复（重复的 KeyDown）
 };
 
 // 播放器抽象：由 PlayerRegistry 按壁纸包 type 创建，App 只持有本接口指针
@@ -115,11 +118,12 @@ public:
     // 是否已有内容生效并覆盖显示（此时 App 跳过底层演示动画的 Present 并隐藏演示 visual）
     virtual bool HasActiveContent() const = 0;
 
-    // 该播放器是否接收交互输入（WebPlayer 返回 true；mpv 视频壁纸等返回 false，
-    // InputRouter 会跳过命中测试/转发，避免无谓开销）
-    virtual bool AcceptsInput() const { return false; }
+    // Step 4 权限模型：内容是否被授权接收指针/键盘输入（授权来源：壁纸包 manifest 的
+    // permissions 字段；默认拒绝）。InputRouter 据此决定是否转发鼠标/键盘事件。
+    virtual bool AcceptsPointer() const { return false; }
+    virtual bool AcceptsKeyboard() const { return false; }
 
-    // 宿主服务事件入口：Step 2 的 InputRouter 会把鼠标事件分发到这里。
+    // 宿主服务事件入口：鼠标（Step 2）与键盘（Step 4）事件都分发到这里。
     // 不需要输入的播放器保持默认空实现即可（mpv/scene 播放器可按需覆盖）。
     virtual void OnInput(const InputEvent&) {}
 

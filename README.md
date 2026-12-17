@@ -10,6 +10,7 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 - **Step 1 已完成（壁纸包 + Player 抽象 + mpv 视频播放器）**：`wallpaper.json` 壁纸包加载与校验、`Player` 统一接口与 `PlayerRegistry`（`web` → WebView2、`video` → mpv 子进程）；本地视频文件可经 mpv 硬解循环播放并支持暂停/恢复。完整暂停策略与配置界面尚未实现。
 - **Step 2 已完成（InputRouter 鼠标交互转发）**：RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 桌面/图标/暂停过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`（移动/按下/抬起/滚轮/拖拽/离开）；移动限速 16ms，按下/抬起/滚轮不丢；普通应用窗口与暂停状态不转发；桌面图标默认不转发（`LWP_INPUT_OVER_ICONS=1` 可临时开启）；页面光标变化（`CursorChanged`）尝试跟随。
 - **Step 3 已完成（AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停）**：WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限控制）；时间/电源/显示/全屏/锁屏/远程桌面系统状态；暂停原因聚合（用户热键/全屏应用/电池/锁屏/远程桌面，任一原因即暂停）；壁纸属性定义解析、持久化到 `%APPDATA%\LiveWallpaper\settings.json` 并支持手改热更新；JS 事件协议 v2（`state.reasons`/`properties`/`audio`/`system`，完整 JSON 解析，非法/未知消息只告警不崩溃）。
+- **Step 4 已完成（权限模型与安全策略：指针/键盘/麦克风/网络）**：manifest `permissions` 全部生效、默认拒绝（启动日志记录授权来源，不记录按键内容/音频内容）；`pointer` 门控鼠标转发；`keyboard` 仅在桌面激活时被动捕获并过滤系统键/IME，经协议 v2 `key` + 自动注入的 DOM 适配脚本合成 `KeyboardEvent`；`microphone` 经 WebView2 `PermissionRequested` 仅虚拟主机来源+权限允许，其余拒绝；`network` 控制外部网络资源（未授权 403）；所有页面禁用上下文菜单/DevTools/脚本对话框/状态栏/缩放，外链导航/弹窗/下载一律拒绝。
 
 ## 构建
 
@@ -63,7 +64,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 | `entry` | 必填，入口文件（包内相对路径；不能是绝对路径或包含 `..`） |
 | `thumbnail` | 可选预览图（包内相对路径，壁纸库用） |
 | `requiredFiles` | 可选，入口之外的必需文件数组（缺失则校验失败、回退演示动画） |
-| `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝；`system-audio` 已在 Step 3 生效（控制 `audio` 事件），其余能力在 Step 4 权限模型生效 |
+| `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝；Step 4 起全部生效（见“权限模型与安全策略”） |
 | `properties` | 可选对象，用户可调属性定义：`slider`（`min`/`max`/`step`/`default`）、`color`（`#RRGGBB`）、`dropdown`（`options`/`default`）、`checkbox`、`text`、`file`（可选 `label`）；当前值持久化到 `%APPDATA%\LiveWallpaper\settings.json` |
 | `arguments` | 可选播放参数，`type: video` 生效：`loop`（默认 `true`）、`muted`（默认 `true`）、`hwdec`（默认 `"auto-safe"`）、`mpvArgs`（追加给 mpv 的参数数组） |
 
@@ -97,7 +98,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 说明：
 
-- Web 壁纸：WebView2 通过虚拟主机 `https://wallpaper.local/` 映射包根目录；任意自包含 HTML/CSS/JS/Canvas 页面均可渲染。鼠标交互已支持（Step 2，见下文“鼠标交互”）；键盘输入尚未转发（Step 4）。
+- Web 壁纸：WebView2 通过虚拟主机 `https://wallpaper.local/` 映射包根目录；任意自包含 HTML/CSS/JS/Canvas 页面均可渲染。鼠标交互（Step 2）与键盘/麦克风（Step 4）均已支持，但需在壁纸包 `wallpaper.json` 的 `permissions` 中声明对应权限（默认拒绝；单文件 `--wallpaper x.html` 没有 manifest，因此默认不接收指针/键盘输入，需要交互请使用带 `permissions` 的壁纸包目录）。
 - 视频壁纸：mpv 子进程以 `--wid=<宿主窗口>` 嵌入宿主窗口，`vo=gpu`（`gpu-context=d3d11`）+ `--hwdec` 硬解、`--panscan=1.0` 等比铺满裁切、`--loop-file=inf`、默认静音；暂停/恢复经命名管道 JSON IPC 下发。`mpv.exe` 查找顺序：环境变量 `LWP_MPV`（可指 exe 或目录）→ `<exe目录>\mpv\mpv.exe` → `<exe目录>\mpv.exe` → `<程序目录>\..\..\third_party\mpv\mpv.exe`。
 - 页面如需使用宿主事件协议（`ready/state/error`），需自行接入 `window.chrome.webview`（参考 `assets/wallpapers/demo-video/index.html`）；不接入也不影响页面渲染。mpv 视频壁纸由宿主直接通过 IPC 暂停/恢复。
 - 性能基线（1080p H.264 视频、2560×1600@200%、3 秒采样，详见 [HANDOFF.md](HANDOFF.md)）：mpv 总内存约 404MB / CPU 7.3% 单核 / GPU 16.0%；WebView2 `<video>` 约 721MB / 16.4% 单核 / 30.0%。
@@ -107,12 +108,44 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 `web` 壁纸页面现在可以像普通网页一样响应鼠标移动、悬停、点击、滚轮、拖拽（例如 `test_resource/black-hole.html` 的光斑、控制面板开关与滑块）：
 
 - **捕获**：`src/host/input_router.cpp` 在隐藏控制窗口上注册 RawInput 鼠标（`RIDEV_INPUTSINK`），被动监听全局鼠标，不拦截也不消耗系统输入。
-- **过滤**：仅当当前播放器可交互（`web`）、未暂停、光标位于桌面区域（`WindowFromPoint` 顶层根窗口为 `Progman`/`WorkerW`）且不在桌面图标上时才转发；普通应用窗口、任务栏、桌面右键菜单等不转发。`Ctrl+Alt+P` 暂停后立即停止转发并发送 LEAVE；恢复后继续。
+- **过滤**：仅当当前播放器可交互（`web`）且壁纸包授予 `pointer` 权限、未暂停、光标位于桌面区域（`WindowFromPoint` 顶层根窗口为 `Progman`/`WorkerW`）且不在桌面图标上时才转发；普通应用窗口、任务栏、桌面右键菜单等不转发。`Ctrl+Alt+P` 暂停后立即停止转发并发送 LEAVE；恢复后继续。
 - **桌面图标策略**：默认**不转发**图标区域（用桌面图标 `SysListView32` 的跨进程 `LVM_HITTEST` 判断），点击图标仍由 Shell 正常选中/双击；设置环境变量 `LWP_INPUT_OVER_ICONS=1` 可在图标上同时转发给壁纸（此时桌面图标也会同时收到真实鼠标事件，后续设置界面会接管该开关）。
 - **坐标与注入**：屏幕物理像素 → 显示器局部物理像素（支持副屏负坐标；多屏按每显示器一个宿主窗口/播放器条目的 per-monitor 布局设计），由 `WebPlayer::OnInput` 调用 `SendMouseInput`（MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE）；`CursorChanged` 事件中尽力 `SetCursor` 跟随页面光标。
 - **限速**：鼠标移动最多每 16ms 转发一次（合并为最新位置）；按下/抬起/滚轮立即转发不丢失，发送前强制冲刷当前位置。日志默认只在“开始/停止向显示器转发”时各记一条，不刷屏。
 - **调试**：`LWP_INPUT_LOG=1` 会记录每个转发事件（便于排查坐标/事件问题）。
-- **限制**：跨屏 span/duplicate 布局未实现，多屏本机未实测；键盘与输入法在 Step 4 接入；`pointer` 权限暂未用 manifest 门控（Step 4 统一权限模型）；mpv 视频壁纸不接收鼠标输入。
+- **限制**：跨屏 span/duplicate 布局未实现，多屏本机未实测；需壁纸包声明 `pointer` 权限（默认拒绝，见下文权限模型）；mpv 视频壁纸不接收鼠标输入。
+
+### 权限模型与安全策略（Step 4）
+
+壁纸页面视为不可信内容：能力只能在壁纸包 `wallpaper.json` 的 `permissions` 中声明（**默认全部拒绝**）；启动日志会记录权限模型与授权来源，权限决策（权限请求/安全拦截）写日志但不记录按键内容或音频内容。当前无设置界面，后续 UI 可在 manifest 之上叠加用户开关。
+
+| 权限 | 生效行为 |
+|---|---|
+| `pointer` | InputRouter 才向页面转发鼠标（移动/按键/滚轮/拖拽）；未授予时鼠标事件不转发（单文件自定义 HTML 没有 manifest → 默认无此权限） |
+| `keyboard` | InputRouter 注册 RawInput 键盘（被动捕获，不拦截系统按键）并经协议 v2 `key` 消息 + 自动注入的 DOM 适配脚本合成 `KeyboardEvent` |
+| `microphone` | WebView2 `PermissionRequested`：仅 `https://wallpaper.local/` 来源且声明本权限时允许 `MICROPHONE`；其他来源/未声明/其他权限一律拒绝（不写入浏览器配置档） |
+| `network` | 允许页面访问外部 `http/https/ws/wss` 资源及本地/回环网络权限；未授予时外部网络请求返回 403 |
+| `system-audio` | 允许推送 `audio` 频谱事件（见 Step 3） |
+
+**键盘交互（`keyboard`）**：
+
+- 仅当桌面本身激活（前台窗口为 `Progman`/`WorkerW`，如点击桌面或 Win+D）且未暂停时转发；普通应用窗口有焦点时不转发；暂停/切走桌面/权限关闭/重挂时会为已按下的键补发 `KeyUp`，避免页面认为按键卡住。
+- 不拦截系统按键（RawInput 被动接收，系统照常收到按键）；不转发 Win 键及 Win 组合、`Alt+Tab`、`Alt+F4`、`Alt+Esc`、`Ctrl+Shift+Esc`、IME 处理键（`VK_PROCESSKEY`/`VK_PACKET`）等。
+- 协议 v2 `key` 消息：`{"version":2,"type":"key","event":"down"|"up","key":"a","code":"KeyA","keyCode":65,"repeat":false,"shiftKey":false,"ctrlKey":false,"altKey":false,"metaKey":false}`；宿主同时向该页面注入小脚本，把 `key` 消息合成 `window`/`document` 上的 `KeyboardEvent`（`isTrusted=false`）。不追求完整浏览器快捷键/IME 组合输入语义，仅面向 opt-in 壁纸。
+- 安全：不记录任何按键内容日志（即使 `LWP_INPUT_LOG=1` 也不记录键盘事件）。
+
+**麦克风（`microphone`）**：
+
+- 页面直接使用 `navigator.mediaDevices.getUserMedia({ audio: true })`；宿主在 `PermissionRequested` 中按“虚拟主机来源 + manifest 权限”决定允许/拒绝，并设置 `SavesInProfile=false`（权限不写入配置档，撤销后下次即拒绝）。
+- 仍依赖 Windows 隐私设置“允许桌面应用访问麦克风”；系统层拒绝时 `getUserMedia` 返回 `NotAllowedError`，页面可捕获并上报，宿主日志记录可理解的拒绝/错误信息（不记录音频内容）。
+
+**默认安全策略（所有页面强制）**：
+
+- 顶层导航仅允许 `https://wallpaper.local/`；外链导航取消并告警（`network` 权限也不放开顶层导航）。
+- 新窗口/弹窗（`window.open`、`target=_blank`）一律拒绝（`NewWindowRequested Handled=TRUE`）。
+- 下载一律取消（`DownloadStarting Cancel=TRUE`）。
+- 禁用上下文菜单、DevTools、脚本对话框（`alert/confirm/prompt`）、状态栏、缩放；保留 WebMessage 供协议 v2 使用。
+- 外部网络请求未授权时 `WebResourceRequested` 返回 403 并告警（每条目每类一次）。
 
 ### 系统能力与自动暂停（Step 3）
 
@@ -149,6 +182,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 | `{"version":2,"type":"properties","values":{...}}` | 属性当前值快照（页面 `ready` 时及每次变更） |
 | `{"version":2,"type":"audio","bands":[128 个 0..1 数值]}` | 系统音频频谱（约 30Hz；需 `system-audio` 权限；暂停时不发送） |
 | `{"version":2,"type":"system","time":{...},"power":{...},"display":{...},"session":{...},"fullscreen":bool}` | 系统状态（约 1Hz 或变化时）；`time` 含 `unixMs/utcOffsetMinutes/year/month/day/hour/minute/second/weekday`，`power` 含 `onAc/hasBattery/batteryPercent/charging`，`display` 含 `count/width/height/dpi/scale`，`session` 含 `locked/remote` |
+| `{"version":2,"type":"key","event":"down"\|"up","key":"a","code":"KeyA","keyCode":65,"repeat":false,"shiftKey":false,"ctrlKey":false,"altKey":false,"metaKey":false}` | 键盘事件（需 `keyboard` 权限；仅桌面激活时发送；注入脚本会再合成 DOM `KeyboardEvent`） |
 
 JS → 宿主：
 
@@ -158,7 +192,7 @@ JS → 宿主：
 | `{"version":1\|2,"type":"state","paused":bool}` | 页面回传执行暂停/恢复后的真实状态（仅日志） |
 | `{"version":1\|2,"type":"error","message":"..."}` | 视频/页面错误 |
 
-未知命名空间 `media`/`pointer`/`key` 预留给后续步骤。宿主在收到 `ready` 后自动同步状态，因此重挂/Explorer 重启后暂停原因、属性值和系统快照不丢失。
+`key` 已在 Step 4 实现；未知命名空间 `media`/`pointer` 预留给后续步骤。宿主在收到 `ready` 后自动同步状态，因此重挂/Explorer 重启后暂停原因、属性值和系统快照不丢失。
 
 日志位于 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）；壁纸包加载结果、mpv 启动命令、IPC 事件、播放器/宿主服务状态切换、暂停原因聚合都会记录（音频频谱不逐帧写日志）。
 

@@ -294,6 +294,17 @@ int App::Run()
     // 失败不致命：壁纸照常显示，只是没有鼠标交互（InputRouter 内部已写日志）
     inputRouter_.Start(ctrl_);
 
+    // ---- 第 4b-2 步：Step 4 权限模型 —— 仅当壁纸包声明 keyboard 权限时启用键盘捕获 ----
+    // 默认关闭（不注册 RawInput 键盘设备）；启用后也只在桌面激活时转发，且不记录按键内容
+    if (hasPackage_ && package_.HasPermission(L"keyboard"))
+    {
+        inputRouter_.SetKeyboardEnabled(true);
+    }
+    else
+    {
+        log::Info("键盘输入未启用（壁纸包未声明 keyboard 权限，默认拒绝）");
+    }
+
     // ---- 第 4c 步：系统状态总线（自动暂停条件 + 协议 v2 system 数据源）----
     // 立即采集一次：初始成立的条件（如电池供电/全屏前台）会触发暂停；之后 500ms Poll 一次
     systemBus_.Start(
@@ -440,6 +451,12 @@ void App::StartPlayer()
               text::WideToUtf8(package.id), text::WideToUtf8(package.title),
               text::WideToUtf8(package.type), text::WideToUtf8(package.entry),
               PathToUtf8(package.root), permissionText);
+    // Step 4 权限模型：授权来源固定为当前壁纸包的 wallpaper.json permissions；未声明即拒绝
+    log::Info("权限模型（授权来源：{} 的 wallpaper.json permissions；未声明即默认拒绝）："
+              "pointer={} keyboard={} microphone={} network={} system-audio={}",
+              text::WideToUtf8(package.id), package.HasPermission(L"pointer"),
+              package.HasPermission(L"keyboard"), package.HasPermission(L"microphone"),
+              package.HasPermission(L"network"), package.HasPermission(L"system-audio"));
 
     std::unique_ptr<players::Player> player = players::PlayerRegistry::Create(package.type);
     if (!player)

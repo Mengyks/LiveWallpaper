@@ -133,6 +133,301 @@ std::vector<std::string> SplitCsv(std::string_view text)
     return out;
 }
 
+// ---- Step 4：权限/安全策略辅助 ----
+
+// 虚拟主机来源检查：仅接受 https://wallpaper.local/ 下的 URI
+bool IsWallpaperLocalUri(const std::wstring& uri)
+{
+    constexpr wchar_t kPrefix[] = L"https://wallpaper.local/";
+    constexpr std::size_t kPrefixLen = (sizeof(kPrefix) / sizeof(kPrefix[0])) - 1;
+    return uri.size() >= kPrefixLen && _wcsnicmp(uri.c_str(), kPrefix, kPrefixLen) == 0;
+}
+
+// 是否属于需要 network 权限的外部网络协议（http/https/ws/wss）
+bool IsNetworkSchemeUri(const std::wstring& uri)
+{
+    auto startsWith = [&uri](const wchar_t* prefix) {
+        const std::size_t len = wcslen(prefix);
+        return uri.size() >= len && _wcsnicmp(uri.c_str(), prefix, len) == 0;
+    };
+    return startsWith(L"http://") || startsWith(L"https://") || startsWith(L"ws://") ||
+           startsWith(L"wss://");
+}
+
+const char* PermissionKindName(COREWEBVIEW2_PERMISSION_KIND kind)
+{
+    switch (kind)
+    {
+    case COREWEBVIEW2_PERMISSION_KIND_MICROPHONE: return "microphone";
+    case COREWEBVIEW2_PERMISSION_KIND_CAMERA: return "camera";
+    case COREWEBVIEW2_PERMISSION_KIND_GEOLOCATION: return "geolocation";
+    case COREWEBVIEW2_PERMISSION_KIND_NOTIFICATIONS: return "notifications";
+    case COREWEBVIEW2_PERMISSION_KIND_OTHER_SENSORS: return "other-sensors";
+    case COREWEBVIEW2_PERMISSION_KIND_CLIPBOARD_READ: return "clipboard-read";
+    case COREWEBVIEW2_PERMISSION_KIND_LOCAL_NETWORK: return "local-network";
+    case COREWEBVIEW2_PERMISSION_KIND_LOOPBACK_NETWORK: return "loopback-network";
+    default: return "other";
+    }
+}
+
+// 物理扫描码 → DOM KeyboardEvent.code（US 物理键位；extended 表示 E0 前缀的扩展键）
+std::string CodeFromScanCode(std::uint32_t scan, bool extended)
+{
+    if (extended)
+    {
+        switch (scan)
+        {
+        case 0x1C: return "NumpadEnter";
+        case 0x1D: return "ControlRight";
+        case 0x35: return "NumpadDivide";
+        case 0x37: return "PrintScreen";
+        case 0x38: return "AltRight";
+        case 0x47: return "Home";
+        case 0x48: return "ArrowUp";
+        case 0x49: return "PageUp";
+        case 0x4B: return "ArrowLeft";
+        case 0x4D: return "ArrowRight";
+        case 0x4F: return "End";
+        case 0x50: return "ArrowDown";
+        case 0x51: return "PageDown";
+        case 0x52: return "Insert";
+        case 0x53: return "Delete";
+        case 0x5B: return "MetaLeft";
+        case 0x5C: return "MetaRight";
+        default: break;
+        }
+    }
+    switch (scan)
+    {
+    case 0x01: return "Escape";
+    case 0x02: return "Digit1";
+    case 0x03: return "Digit2";
+    case 0x04: return "Digit3";
+    case 0x05: return "Digit4";
+    case 0x06: return "Digit5";
+    case 0x07: return "Digit6";
+    case 0x08: return "Digit7";
+    case 0x09: return "Digit8";
+    case 0x0A: return "Digit9";
+    case 0x0B: return "Digit0";
+    case 0x0C: return "Minus";
+    case 0x0D: return "Equal";
+    case 0x0E: return "Backspace";
+    case 0x0F: return "Tab";
+    case 0x10: return "KeyQ";
+    case 0x11: return "KeyW";
+    case 0x12: return "KeyE";
+    case 0x13: return "KeyR";
+    case 0x14: return "KeyT";
+    case 0x15: return "KeyY";
+    case 0x16: return "KeyU";
+    case 0x17: return "KeyI";
+    case 0x18: return "KeyO";
+    case 0x19: return "KeyP";
+    case 0x1A: return "BracketLeft";
+    case 0x1B: return "BracketRight";
+    case 0x1C: return "Enter";
+    case 0x1D: return "ControlLeft";
+    case 0x1E: return "KeyA";
+    case 0x1F: return "KeyS";
+    case 0x20: return "KeyD";
+    case 0x21: return "KeyF";
+    case 0x22: return "KeyG";
+    case 0x23: return "KeyH";
+    case 0x24: return "KeyJ";
+    case 0x25: return "KeyK";
+    case 0x26: return "KeyL";
+    case 0x27: return "Semicolon";
+    case 0x28: return "Quote";
+    case 0x29: return "Backquote";
+    case 0x2A: return "ShiftLeft";
+    case 0x2B: return "Backslash";
+    case 0x2C: return "KeyZ";
+    case 0x2D: return "KeyX";
+    case 0x2E: return "KeyC";
+    case 0x2F: return "KeyV";
+    case 0x30: return "KeyB";
+    case 0x31: return "KeyN";
+    case 0x32: return "KeyM";
+    case 0x33: return "Comma";
+    case 0x34: return "Period";
+    case 0x35: return "Slash";
+    case 0x36: return "ShiftRight";
+    case 0x37: return "NumpadMultiply";
+    case 0x38: return "AltLeft";
+    case 0x39: return "Space";
+    case 0x3A: return "CapsLock";
+    case 0x3B: return "F1";
+    case 0x3C: return "F2";
+    case 0x3D: return "F3";
+    case 0x3E: return "F4";
+    case 0x3F: return "F5";
+    case 0x40: return "F6";
+    case 0x41: return "F7";
+    case 0x42: return "F8";
+    case 0x43: return "F9";
+    case 0x44: return "F10";
+    case 0x45: return "NumLock";
+    case 0x46: return "ScrollLock";
+    case 0x47: return "Numpad7";
+    case 0x48: return "Numpad8";
+    case 0x49: return "Numpad9";
+    case 0x4A: return "NumpadSubtract";
+    case 0x4B: return "Numpad4";
+    case 0x4C: return "Numpad5";
+    case 0x4D: return "Numpad6";
+    case 0x4E: return "NumpadAdd";
+    case 0x4F: return "Numpad1";
+    case 0x50: return "Numpad2";
+    case 0x51: return "Numpad3";
+    case 0x52: return "Numpad0";
+    case 0x53: return "NumpadDecimal";
+    case 0x57: return "F11";
+    case 0x58: return "F12";
+    default: return "Unidentified";
+    }
+}
+
+// 虚拟键码 → DOM KeyboardEvent.key（基础 US 字母/数字/常用控制键；不处理 IME 组合输入）
+std::string KeyFromVk(std::uint32_t vk, bool shift)
+{
+    if (vk >= 'A' && vk <= 'Z')
+    {
+        bool upper = shift;
+        if ((GetAsyncKeyState(VK_CAPITAL) & 1) != 0)
+        {
+            upper = !upper;
+        }
+        return std::string(1, static_cast<char>(vk - 'A' + (upper ? 'A' : 'a')));
+    }
+    if (vk >= '0' && vk <= '9')
+    {
+        static constexpr char kShiftedDigits[] = ")!@#$%^&*(";
+        if (shift)
+        {
+            return std::string(1, kShiftedDigits[vk - '0']);
+        }
+        return std::string(1, static_cast<char>('0' + (vk - '0')));
+    }
+    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
+    {
+        return std::string(1, static_cast<char>('0' + (vk - VK_NUMPAD0)));
+    }
+    if (vk >= VK_F1 && vk <= VK_F12)
+    {
+        return std::format("F{}", vk - VK_F1 + 1);
+    }
+    switch (vk)
+    {
+    case VK_BACK: return "Backspace";
+    case VK_TAB: return "Tab";
+    case VK_CLEAR: return "Clear";
+    case VK_RETURN: return "Enter";
+    case VK_SHIFT:
+    case VK_LSHIFT:
+    case VK_RSHIFT: return "Shift";
+    case VK_CONTROL:
+    case VK_LCONTROL:
+    case VK_RCONTROL: return "Control";
+    case VK_MENU:
+    case VK_LMENU:
+    case VK_RMENU: return "Alt";
+    case VK_CAPITAL: return "CapsLock";
+    case VK_ESCAPE: return "Escape";
+    case VK_SPACE: return " ";
+    case VK_PRIOR: return "PageUp";
+    case VK_NEXT: return "PageDown";
+    case VK_END: return "End";
+    case VK_HOME: return "Home";
+    case VK_LEFT: return "ArrowLeft";
+    case VK_UP: return "ArrowUp";
+    case VK_RIGHT: return "ArrowRight";
+    case VK_DOWN: return "ArrowDown";
+    case VK_INSERT: return "Insert";
+    case VK_DELETE: return "Delete";
+    case VK_SNAPSHOT: return "PrintScreen";
+    case VK_NUMLOCK: return "NumLock";
+    case VK_SCROLL: return "ScrollLock";
+    case VK_MULTIPLY: return "*";
+    case VK_ADD: return "+";
+    case VK_SUBTRACT: return "-";
+    case VK_DECIMAL: return ".";
+    case VK_DIVIDE: return "/";
+    case VK_OEM_1: return shift ? ":" : ";";
+    case VK_OEM_PLUS: return shift ? "+" : "=";
+    case VK_OEM_COMMA: return shift ? "<" : ",";
+    case VK_OEM_MINUS: return shift ? "_" : "-";
+    case VK_OEM_PERIOD: return shift ? ">" : ".";
+    case VK_OEM_2: return shift ? "?" : "/";
+    case VK_OEM_3: return shift ? "~" : "`";
+    case VK_OEM_4: return shift ? "{" : "[";
+    case VK_OEM_5: return shift ? "|" : "\\";
+    case VK_OEM_6: return shift ? "}" : "]";
+    case VK_OEM_7: return shift ? "\"" : "'";
+    case VK_LWIN:
+    case VK_RWIN: return "Meta";
+    default: return "";
+    }
+}
+
+// 协议 v2 key 消息：键盘事件（不含任何日志输出，避免记录按键内容）
+std::wstring BuildKeyMessage(const InputEvent& event)
+{
+    const bool shift = (event.modifiers & input_flags::kModifierShift) != 0;
+    const bool ctrl = (event.modifiers & input_flags::kModifierCtrl) != 0;
+    const bool alt = (event.modifiers & input_flags::kModifierAlt) != 0;
+    json::Value message = MakeProtocolMessage("key");
+    message.Set("event", json::Value::MakeString(
+                            event.type == InputEvent::Type::KeyDown ? "down" : "up"));
+    message.Set("key", json::Value::MakeString(KeyFromVk(event.keyCode, shift)));
+    message.Set("code",
+                json::Value::MakeString(CodeFromScanCode(event.scanCode, event.extended)));
+    message.Set("keyCode", json::Value::MakeNumber(event.keyCode));
+    message.Set("repeat", json::Value::MakeBool(event.repeat));
+    message.Set("shiftKey", json::Value::MakeBool(shift));
+    message.Set("ctrlKey", json::Value::MakeBool(ctrl));
+    message.Set("altKey", json::Value::MakeBool(alt));
+    message.Set("metaKey", json::Value::MakeBool(false));
+    return text::Utf8ToWide(json::Serialize(message));
+}
+
+// 键盘适配脚本（仅 keyboard 权限页面注入）：把协议 v2 `key` 消息合成为 DOM KeyboardEvent。
+// 合成事件 isTrusted=false；不追求完整浏览器快捷键/IME 语义（opt-in 壁纸的最小事件桥）。
+constexpr wchar_t kKeyboardBridgeScript[] = LR"JS(
+(() => {
+  const bridge = window.chrome && window.chrome.webview;
+  if (!bridge || window.__lwpKeyboardBridgeInstalled) return;
+  window.__lwpKeyboardBridgeInstalled = true;
+  bridge.addEventListener('message', (event) => {
+    const m = event.data;
+    if (!m || m.type !== 'key' || (m.event !== 'down' && m.event !== 'up')) return;
+    const type = m.event === 'down' ? 'keydown' : 'keyup';
+    let ev;
+    try {
+      ev = new KeyboardEvent(type, {
+        key: m.key || '',
+        code: m.code || '',
+        bubbles: true,
+        cancelable: true,
+        repeat: !!m.repeat,
+        shiftKey: !!m.shiftKey,
+        ctrlKey: !!m.ctrlKey,
+        altKey: !!m.altKey,
+        metaKey: !!m.metaKey
+      });
+    } catch (e) {
+      return;
+    }
+    try {
+      Object.defineProperty(ev, 'keyCode', { get: () => m.keyCode || 0 });
+      Object.defineProperty(ev, 'which', { get: () => m.keyCode || 0 });
+    } catch (e) {}
+    const target = document.activeElement || document.body || document.documentElement || document;
+    if (target && target.dispatchEvent) target.dispatchEvent(ev);
+  });
+})();
+)JS";
+
 }  // namespace
 
 WebPlayer::~WebPlayer()
@@ -157,7 +452,11 @@ bool WebPlayer::Start(const core::WallpaperPackage& package)
     }
     assetDir_ = assetDir;
     entryPage_ = entryPage;
-    // 是否允许推送系统音频频谱（协议 v2 audio 事件）：由壁纸包 manifest 的 permissions 决定
+    // Step 4 权限模型：全部来自壁纸包 manifest 的 permissions（默认全部拒绝）
+    pointerAllowed_ = package.HasPermission(L"pointer");
+    keyboardAllowed_ = package.HasPermission(L"keyboard");
+    microphoneAllowed_ = package.HasPermission(L"microphone");
+    networkAllowed_ = package.HasPermission(L"network");
     systemAudioAllowed_ = package.HasPermission(L"system-audio");
 
     const std::wstring userDataFolder = WebViewUserDataFolder();
@@ -477,7 +776,15 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
                 }
                 if (DisplayEntry* e = FindEntry(displayIndex))
                 {
-                    SetEntryActive(*e, success != FALSE);
+                    if (success != FALSE)
+                    {
+                        SetEntryActive(*e, true);
+                    }
+                    else if (!e->active)
+                    {
+                        SetEntryActive(*e, false);  // 首次导航失败：保持演示动画兜底
+                    }
+                    // 页面已活跃时，被安全策略取消的外链导航等失败不应把内容判为不可用
                 }
                 log::Info("WebView2 页面加载完成：display={} isSuccess={}",
                           displayIndex, success != FALSE);
@@ -535,6 +842,273 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
               displayIndex, static_cast<unsigned>(navEvHr), static_cast<unsigned>(failEvHr),
               static_cast<unsigned>(msgEvHr), static_cast<unsigned>(cursorEvHr));
 
+    // ---- Step 4：权限模型与安全策略（壁纸页面视为不可信内容）----
+    // 1) WebView2 设置：关闭上下文菜单 / DevTools / 脚本对话框 / 状态栏 / 缩放（保留 WebMessage）
+    Microsoft::WRL::ComPtr<ICoreWebView2Settings> webSettings;
+    if (SUCCEEDED(entry->webview->get_Settings(&webSettings)) && webSettings)
+    {
+        webSettings->put_AreDefaultScriptDialogsEnabled(FALSE);
+        webSettings->put_IsStatusBarEnabled(FALSE);
+        webSettings->put_AreDevToolsEnabled(FALSE);
+        webSettings->put_AreDefaultContextMenusEnabled(FALSE);
+        webSettings->put_IsZoomControlEnabled(FALSE);
+    }
+
+    EventRegistrationToken securityToken = {};
+
+    // 2) 顶层导航：只允许 https://wallpaper.local/ 内；外链导航默认拒绝（network 权限不放开顶层导航）
+    entry->webview->add_NavigationStarting(
+        Microsoft::WRL::Callback<ICoreWebView2NavigationStartingEventHandler>(
+            [this, displayIndex](ICoreWebView2*,
+                                 ICoreWebView2NavigationStartingEventArgs* args) -> HRESULT {
+                if (!args)
+                {
+                    return S_OK;
+                }
+                LPWSTR rawUri = nullptr;
+                std::wstring uri;
+                if (SUCCEEDED(args->get_Uri(&rawUri)) && rawUri)
+                {
+                    uri = rawUri;
+                    CoTaskMemFree(rawUri);
+                }
+                if (!IsWallpaperLocalUri(uri))
+                {
+                    args->put_Cancel(TRUE);
+                    if (DisplayEntry* e = FindEntry(displayIndex);
+                        e && !e->blockedNavLogged)
+                    {
+                        e->blockedNavLogged = true;
+                        log::Warn("WebView2 阻止外部导航：display={} uri={}（安全策略：默认拒绝）",
+                                  displayIndex, WideToUtf8(uri));
+                    }
+                }
+                return S_OK;
+            })
+            .Get(),
+        &securityToken);
+
+    // 3) 新窗口（window.open / target=_blank）一律拒绝
+    entry->webview->add_NewWindowRequested(
+        Microsoft::WRL::Callback<ICoreWebView2NewWindowRequestedEventHandler>(
+            [this, displayIndex](ICoreWebView2*,
+                                 ICoreWebView2NewWindowRequestedEventArgs* args) -> HRESULT {
+                if (!args)
+                {
+                    return S_OK;
+                }
+                LPWSTR rawUri = nullptr;
+                std::wstring uri;
+                if (SUCCEEDED(args->get_Uri(&rawUri)) && rawUri)
+                {
+                    uri = rawUri;
+                    CoTaskMemFree(rawUri);
+                }
+                args->put_Handled(TRUE);  // 拒绝创建新窗口
+                if (DisplayEntry* e = FindEntry(displayIndex); e && !e->blockedWindowLogged)
+                {
+                    e->blockedWindowLogged = true;
+                    log::Warn("WebView2 阻止新窗口请求：display={} uri={}（安全策略：默认拒绝）",
+                              displayIndex, WideToUtf8(uri));
+                }
+                return S_OK;
+            })
+            .Get(),
+        &securityToken);
+
+    // 4) 权限请求（麦克风等）：默认拒绝；仅虚拟主机来源 + manifest 对应权限时允许
+    entry->webview->add_PermissionRequested(
+        Microsoft::WRL::Callback<ICoreWebView2PermissionRequestedEventHandler>(
+            [this, displayIndex](ICoreWebView2*,
+                                 ICoreWebView2PermissionRequestedEventArgs* args) -> HRESULT {
+                if (!args)
+                {
+                    return S_OK;
+                }
+                COREWEBVIEW2_PERMISSION_KIND kind =
+                    COREWEBVIEW2_PERMISSION_KIND_UNKNOWN_PERMISSION;
+                args->get_PermissionKind(&kind);
+                LPWSTR rawUri = nullptr;
+                std::wstring uri;
+                if (SUCCEEDED(args->get_Uri(&rawUri)) && rawUri)
+                {
+                    uri = rawUri;
+                    CoTaskMemFree(rawUri);
+                }
+                const bool fromWallpaperHost = IsWallpaperLocalUri(uri);
+                bool allow = false;
+                std::string source;
+                if (kind == COREWEBVIEW2_PERMISSION_KIND_MICROPHONE)
+                {
+                    if (!fromWallpaperHost)
+                    {
+                        source = "来源不是 https://wallpaper.local/，一律拒绝";
+                    }
+                    else if (!microphoneAllowed_)
+                    {
+                        source = "wallpaper.json permissions 未声明 microphone，默认拒绝";
+                    }
+                    else
+                    {
+                        allow = true;
+                        source = "wallpaper.json permissions 含 microphone，且来源为虚拟主机";
+                    }
+                }
+                else if (kind == COREWEBVIEW2_PERMISSION_KIND_LOCAL_NETWORK ||
+                         kind == COREWEBVIEW2_PERMISSION_KIND_LOOPBACK_NETWORK)
+                {
+                    if (!fromWallpaperHost)
+                    {
+                        source = "来源不是 https://wallpaper.local/，一律拒绝";
+                    }
+                    else if (!networkAllowed_)
+                    {
+                        source = "wallpaper.json permissions 未声明 network，默认拒绝";
+                    }
+                    else
+                    {
+                        allow = true;
+                        source = "wallpaper.json permissions 含 network，且来源为虚拟主机";
+                    }
+                }
+                else
+                {
+                    source = "非麦克风/网络类权限默认拒绝";
+                }
+                args->put_State(allow ? COREWEBVIEW2_PERMISSION_STATE_ALLOW
+                                      : COREWEBVIEW2_PERMISSION_STATE_DENY);
+                // 不写入浏览器配置档：权限始终以每次运行的 manifest 为准（撤销权限立即生效）
+                Microsoft::WRL::ComPtr<ICoreWebView2PermissionRequestedEventArgs3> args3;
+                if (SUCCEEDED(args->QueryInterface(IID_PPV_ARGS(&args3))) && args3)
+                {
+                    args3->put_SavesInProfile(FALSE);
+                }
+                if (allow)
+                {
+                    log::Info("WebView2 权限请求：display={} kind={} uri={} → 允许（授权来源：{}）",
+                              displayIndex, PermissionKindName(kind), WideToUtf8(uri), source);
+                }
+                else
+                {
+                    log::Warn("WebView2 权限请求：display={} kind={} uri={} → 拒绝（{}）",
+                              displayIndex, PermissionKindName(kind), WideToUtf8(uri), source);
+                }
+                return S_OK;
+            })
+            .Get(),
+        &securityToken);
+
+    // 5) 下载：一律取消（安全策略默认拒绝）
+    Microsoft::WRL::ComPtr<ICoreWebView2_4> webview4;
+    if (SUCCEEDED(entry->webview.As(&webview4)) && webview4)
+    {
+        webview4->add_DownloadStarting(
+            Microsoft::WRL::Callback<ICoreWebView2DownloadStartingEventHandler>(
+                [this, displayIndex](ICoreWebView2*,
+                                     ICoreWebView2DownloadStartingEventArgs* args) -> HRESULT {
+                    if (!args)
+                    {
+                        return S_OK;
+                    }
+                    args->put_Cancel(TRUE);
+                    if (DisplayEntry* e = FindEntry(displayIndex);
+                        e && !e->blockedDownloadLogged)
+                    {
+                        e->blockedDownloadLogged = true;
+                        log::Warn("WebView2 阻止下载请求：display={}（安全策略：默认拒绝）",
+                                  displayIndex);
+                    }
+                    return S_OK;
+                })
+                .Get(),
+            &securityToken);
+    }
+
+    // 6) 外部网络请求：虚拟主机/本地内联资源始终允许；其他 http/https/ws/wss 需 network 权限，
+    //    否则拦截（返回 403），避免不可信壁纸页面访问外部网络。
+    if (SUCCEEDED(entry->webview->AddWebResourceRequestedFilter(
+            L"*", COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)))
+    {
+        entry->webview->add_WebResourceRequested(
+            Microsoft::WRL::Callback<ICoreWebView2WebResourceRequestedEventHandler>(
+                [this, displayIndex](ICoreWebView2*,
+                                     ICoreWebView2WebResourceRequestedEventArgs* args) -> HRESULT {
+                    if (!args)
+                    {
+                        return S_OK;
+                    }
+                    Microsoft::WRL::ComPtr<ICoreWebView2WebResourceRequest> request;
+                    if (FAILED(args->get_Request(&request)) || !request)
+                    {
+                        return S_OK;
+                    }
+                    LPWSTR rawUri = nullptr;
+                    std::wstring uri;
+                    if (SUCCEEDED(request->get_Uri(&rawUri)) && rawUri)
+                    {
+                        uri = rawUri;
+                        CoTaskMemFree(rawUri);
+                    }
+                    if (IsWallpaperLocalUri(uri) || !IsNetworkSchemeUri(uri))
+                    {
+                        return S_OK;  // 虚拟主机资源与 data/blob/about 等内联资源
+                    }
+                    if (networkAllowed_)
+                    {
+                        return S_OK;  // manifest 授予 network 权限：允许外部网络访问
+                    }
+                    if (DisplayEntry* e = FindEntry(displayIndex);
+                        e && !e->blockedNetworkLogged)
+                    {
+                        e->blockedNetworkLogged = true;
+                        log::Warn("WebView2 阻止外部网络请求：display={} uri={}"
+                                  "（安全策略：未授予 network 权限）",
+                                  displayIndex, WideToUtf8(uri));
+                    }
+                    if (env_)
+                    {
+                        Microsoft::WRL::ComPtr<ICoreWebView2WebResourceResponse> response;
+                        if (SUCCEEDED(env_->CreateWebResourceResponse(
+                                nullptr, 403, L"Blocked", L"", &response)) &&
+                            response)
+                        {
+                            args->put_Response(response.Get());
+                        }
+                    }
+                    return S_OK;
+                })
+                .Get(),
+            &securityToken);
+    }
+
+    // 7) 键盘权限：注入适配脚本（仅把协议 v2 `key` 消息合成为 DOM KeyboardEvent；不提供额外能力）
+    if (keyboardAllowed_)
+    {
+        const HRESULT scriptHr = entry->webview->AddScriptToExecuteOnDocumentCreated(
+            kKeyboardBridgeScript,
+            Microsoft::WRL::Callback<
+                ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+                [displayIndex](HRESULT result, LPCWSTR) -> HRESULT {
+                    if (FAILED(result))
+                    {
+                        log::Warn("WebView2 注入键盘适配脚本失败：display={} hr=0x{:08X}",
+                                  displayIndex, static_cast<unsigned>(result));
+                    }
+                    return S_OK;
+                })
+                .Get());
+        if (FAILED(scriptHr))
+        {
+            log::Warn("WebView2 注册键盘适配脚本失败：display={} hr=0x{:08X}", displayIndex,
+                      static_cast<unsigned>(scriptHr));
+        }
+    }
+
+    log::Info("WebView2 安全策略与权限：display={} pointer={} keyboard={} microphone={} "
+              "network={} system-audio={}（来源：wallpaper.json permissions；外链导航/弹窗/下载默认拒绝）",
+              displayIndex, pointerAllowed_, keyboardAllowed_, microphoneAllowed_, networkAllowed_,
+              systemAudioAllowed_);
+
     // （9）开始导航到映射后的壁纸页面（entryPage_ 由调用方指定，如 index.html 或 black-hole.html）
     const std::wstring url = L"https://wallpaper.local/" + EncodeUrlPath(entryPage_);
     const HRESULT navHr = entry->webview->Navigate(url.c_str());
@@ -550,6 +1124,32 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
 //   - 键盘事件（KeyDown/KeyUp）留给 Step 4。
 void WebPlayer::OnInput(const InputEvent& event)
 {
+    // Step 4：键盘事件以协议 v2 `key` 消息广播给所有已授权页面（不绑定具体显示器）。
+    // 安全要求：这里不记录任何按键内容日志（发送失败也只记错误码）。
+    if (event.type == InputEvent::Type::KeyDown || event.type == InputEvent::Type::KeyUp)
+    {
+        if (!keyboardAllowed_ || paused_)
+        {
+            return;
+        }
+        const std::wstring json = BuildKeyMessage(event);
+        for (auto& keyEntry : entries_)
+        {
+            if (!keyEntry->ready || !keyEntry->webview)
+            {
+                continue;
+            }
+            const HRESULT hr = keyEntry->webview->PostWebMessageAsJson(json.c_str());
+            if (FAILED(hr) && !keyEntry->keyboardFailLogged)
+            {
+                keyEntry->keyboardFailLogged = true;
+                log::Error("宿主事件发送失败：display={} key hr=0x{:08X}", keyEntry->index,
+                           static_cast<unsigned>(hr));
+            }
+        }
+        return;
+    }
+
     DisplayEntry* entry = FindEntry(event.displayIndex);
     if (!entry || !entry->compController)
     {
@@ -1024,6 +1624,11 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     entry.audioLogged = false;
     entry.audioFailLogged = false;
     entry.systemLogged = false;
+    entry.keyboardFailLogged = false;
+    entry.blockedNavLogged = false;
+    entry.blockedWindowLogged = false;
+    entry.blockedDownloadLogged = false;
+    entry.blockedNetworkLogged = false;
 }
 
 }  // namespace lwp::players

@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A、Phase 1 MVP、Step 1、Step 2 与 Step 3（AudioBus/SystemBus/PropertyStore/协议 v2/自动暂停）已完成** —— 壁纸包 + `Player`/`PlayerRegistry`（WebView2 / mpv）；`InputRouter` 鼠标交互转发；`PauseState` 聚合 user/fullscreen/battery/locked/remote 暂停原因（任一即暂停）；`AudioBus` WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限）；`SystemBus` 时间/电源/显示/全屏/锁屏/远程状态；`PropertyStore` 属性持久化到 `%APPDATA%\LiveWallpaper\settings.json`（支持手改热更新）；JS 事件协议 v2（state/properties/audio/system，完整 JSON 解析）。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 4（键盘/麦克风权限）
+> 当前阶段：**阶段 A、Phase 1 MVP、Step 1、Step 2、Step 3 与 Step 4（权限模型与安全策略）已完成** —— 壁纸包 + `Player`/`PlayerRegistry`（WebView2 / mpv）；`InputRouter` 鼠标与键盘输入路由（pointer/keyboard 权限门控、仅桌面激活转发、过滤系统键/IME、不记录按键内容）；`PauseState` 暂停原因聚合；`AudioBus`/`SystemBus`/`PropertyStore` 宿主服务；JS 事件协议 v2（state/properties/audio/system/key，完整 JSON 解析）；WebView2 权限请求（麦克风仅虚拟主机+manifest 授权）、外链导航/弹窗/下载/外部网络默认拒绝与安全设置锁定。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 5（多进程、操作界面与生态）
 
 ---
 
@@ -64,12 +64,12 @@ LiveWallpaper\                   ← 仓库根目录
 │   ├─ core\property_store.{h,cpp} ← 壁纸属性值存储（settings.json 持久化 / 外部修改检测 / SetValue）
 │   ├─ host\desktop_layer.{h,cpp} ← 桌面挂载层：结构探测、宿主窗口、z 序看门狗
 │   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：设备、交换链、visual、叠加层、演示内容显隐
-│   ├─ host\input_router.{h,cpp}  ← 鼠标输入路由：RawInput 捕获、桌面/图标/暂停过滤、坐标换算、16ms 限速
+│   ├─ host\input_router.{h,cpp}  ← 输入路由：RawInput 鼠标/键盘捕获、权限门控（pointer/keyboard）、桌面/图标/暂停过滤、坐标换算、16ms 限速
 │   ├─ host\audio_bus.{h,cpp}     ← 系统音频频谱：WASAPI loopback → 降混/重采样/FFT → 128 段 ≈30Hz
 │   ├─ host\system_bus.{h,cpp}    ← 系统状态总线：时间/电源/显示/全屏/锁屏/远程 → 自动暂停 + system 快照
-│   ├─ players\player.h           ← Player 抽象接口（生命周期 + 输入/属性/音频/系统事件入口）
+│   ├─ players\player.h           ← Player 抽象接口（生命周期 + 输入/属性/音频/系统事件入口 + AcceptsPointer/AcceptsKeyboard 权限）
 │   ├─ players\player_registry.{h,cpp} ← 按包 type 创建播放器（web / video）
-│   ├─ players\web\web_player.{h,cpp} ← WebView2 composition hosting 播放器（type: web）
+│   ├─ players\web\web_player.{h,cpp} ← WebView2 播放器（type: web；协议 v2、权限模型/安全策略、SendMouseInput、键盘适配脚本）
 │   ├─ players\video\video_player.{h,cpp} ← mpv 子进程 + JSON IPC 播放器（type: video）
 │   └─ ui\ (空，后续阶段)         ← 设置界面
 ├─ Win32Study\
@@ -371,6 +371,48 @@ LiveWallpaper\                   ← 仓库根目录
 | 真实电池供电/远程桌面 | ⏸ 部分未实测 | 电池通过 `LWP_TEST_ON_BATTERY=1` 验证聚合；远程桌面 `SM_REMOTESESSION` 仅代码实现（本机非远程会话） |
 | 多屏 | ⏸ 暂缓 | 本机单屏；系统状态仅报告主显示器物理像素/DPI，多屏细粒度全屏规则未实现 |
 
+### 4.17 Step 4：权限模型 + 键盘输入 + 麦克风/安全策略（2026-12-17 完成）
+
+- **权限模型（唯一来源：`wallpaper.json permissions`，默认全部拒绝）**：
+  - `App::StartPlayer` 启动日志：`权限模型（授权来源：<id> 的 wallpaper.json permissions；未声明即默认拒绝）：pointer=… keyboard=… microphone=… network=… system-audio=…`；`WebPlayer` 每个显示器记录 `WebView2 安全策略与权限：display=… pointer=… keyboard=… microphone=… network=… system-audio=…`；权限请求/安全拦截日志记录允许/拒绝及授权来源，**不记录按键内容/音频内容**。
+  - `Player` 接口：`AcceptsInput()` 拆分为 `AcceptsPointer()` / `AcceptsKeyboard()`（`WebPlayer` 返回 manifest 权限位，`VideoPlayer` 默认 false）；`InputEvent` 增加 `scanCode` / `extended` / `repeat`（键盘事件）。
+  - **pointer**：InputRouter 鼠标过滤改为检查 `player_->AcceptsPointer()`；未声明 `pointer` 时不转发鼠标（单文件 `--wallpaper x.html` 无 manifest → 默认无指针/键盘输入，需要交互的壁纸须使用含 `permissions` 的包目录）。
+  - **keyboard**：`App` 仅在包声明 `keyboard` 时调用 `InputRouter::SetKeyboardEnabled(true)`（否则日志 `键盘输入未启用（壁纸包未声明 keyboard 权限，默认拒绝）`）；开启后 `InputRouter::UpdateKeyboardDeviceRegistration` 注册 RawInput 键盘（usagePage 0x01 / usage 0x06，`RIDEV_INPUTSINK`，被动不拦截），日志记录授权来源，不记录按键内容。
+  - **microphone / network / system-audio**：见下 WebPlayer 安全策略；`system-audio` 已在 Step 3 生效。
+- **键盘捕获与转发（`host/input_router` + `WebPlayer`）**：
+  - `HandleRawKeyboard`：全局 RawInput 跟踪真实修饰键状态（Shift/Ctrl/Alt/Win，任何情况下都跟踪）；过滤不转发：Win 键及 Win 按下期间的所有键、`Alt+Tab`、`Alt+F4`、`Alt+Esc`、`Ctrl+Shift+Esc`、`VK_PROCESSKEY`（IME 处理中）/`VK_PACKET`；被过滤的键按下/抬起成对抑制（`suppressedKeys_`），不会产生孤儿事件；`CanForwardKeyboard` = 有 keyboard 权限 + 播放器 `AcceptsKeyboard()` + 未暂停 + `IsDesktopForeground()`（`GetForegroundWindow` 类为 `Progman`/`WorkerW`，即桌面被选中/Win+D）；repeat 通过 `heldKeys_` 判定；只为已转发按下的键发送 KeyUp；**不输出任何键盘事件日志（即使 `LWP_INPUT_LOG=1`）**。
+  - `ReleaseHeldKeys`：暂停/切走桌面/键盘权限关闭/播放器切换时给所有已按下的键补发 KeyUp（App 的 16ms `Tick` 检测；暂停热键/系统暂停会立即触发），避免页面按键卡住；重建 `Reset` 时静默清空；`Stop` 注销鼠标+键盘 RawInput。
+  - `WebPlayer::OnInput` 键盘分支：`keyboardAllowed_ && !paused_` 时构建协议 v2 `key` 消息广播给所有已 ready 页面（不记录日志）。`KeyFromVk`/`CodeFromScanCode`/`BuildKeyMessage`：VKey → DOM `key`（字母考虑 Shift/Caps、数字/标点、F1–F12、方向键/小键盘等），物理扫描码（含 E0 扩展） → DOM `code`；消息字段 `event/key/code/keyCode/repeat/shiftKey/ctrlKey/altKey/metaKey`。
+  - 仅当 `keyboard` 权限时通过 `AddScriptToExecuteOnDocumentCreated` 注入 `kKeyboardBridgeScript`：监听 `chrome.webview` 的 `type:"key"` 消息并在 `document.activeElement || body` 上派发 `KeyboardEvent`（bubbles/cancelable，`isTrusted=false`，用 `defineProperty` 提供兼容 `keyCode/which`）；不追求完整浏览器快捷键/IME 语义。
+- **WebView2 安全策略与权限事件（`WebPlayer::OnControllerCreated`）**：
+  - **Settings**：关闭默认上下文菜单、DevTools、脚本对话框（alert/confirm/prompt）、状态栏、缩放；保留 WebMessage（协议 v2 需要）。
+  - **NavigationStarting**：仅允许 `https://wallpaper.local/` 前缀（大小写不敏感）的顶层导航；其他 `put_Cancel(TRUE)` 并首次告警（`blockedNavLogged`）。同时修复：被取消导航导致的 `NavigationCompleted(isSuccess=false)` 不再把已活跃页面判为不可用（仅首次加载失败才回退演示动画）。
+  - **NewWindowRequested**：`Handled=TRUE` 一律拒绝并首次告警。
+  - **PermissionRequested**：`MICROPHONE` 仅当 `IsWallpaperLocalUri(uri)` 且 `microphoneAllowed_` 时 `COREWEBVIEW2_PERMISSION_STATE_ALLOW`；`LOCAL_NETWORK`/`LOOPBACK_NETWORK` 仅当虚拟主机来源且 `networkAllowed_` 时允许；其余一律 DENY；QI `ICoreWebView2PermissionRequestedEventArgs3` 设置 `SavesInProfile(FALSE)`（权限不写入浏览器配置档）；日志记录 kind/uri/允许或拒绝原因（授权来源：manifest）。
+  - **DownloadStarting**（`ICoreWebView2_4`）：`Cancel=TRUE` 一律取消并首次告警。
+  - **WebResourceRequested**（`AddWebResourceRequestedFilter(L"*", CONTEXT_ALL)`）：`https://wallpaper.local/` 与非网络协议（data/blob/about 等）直接允许；外部 http/https/ws/wss 在 `networkAllowed_` 时允许，否则用 `env_->CreateWebResourceResponse(nullptr, 403, L"Blocked", L"", ...)` 拦截并首次告警（`blockedNetworkLogged`）。
+  - 新增每条目拦截日志标志 `blockedNavLogged/blockedWindowLogged/blockedDownloadLogged/blockedNetworkLogged/keyboardFailLogged`，`CloseEntry` 重置。
+
+### 4.18 Step 4 验证记录（2026-12-17，本机 26H2，单屏 2560×1600@200%）
+
+| 验收项 | 结果 | 证据 |
+|---|---|---|
+| 默认拒绝安全测试（`test_resource\step4-security`，`permissions: []`） | ✅ 通过 | 启动日志权限全 false、`键盘输入未启用（…未声明 keyboard 权限…）`、安全策略与权限 all false；`sec-input` probe 持续 `pointer/keyDom/keyRaw/audio=0`；桌面前台（Win+D 后 `Progman`）移动鼠标 + 发 F12 后计数仍全 0 |
+| 外链导航默认拒绝 | ✅ 通过 | 页面执行 `location.href='https://example.com/'`：日志 `WebView2 阻止外部导航：display=0 uri=https://example.com/（安全策略：默认拒绝）`；页面 probe `phase:"still-here", host:"wallpaper.local"`；修复后不再出现“播放器内容不可用/恢复演示动画”误判 |
+| 弹窗/下载默认拒绝 | ✅ 通过 | `window.open('https://example.com/')` → 日志 `阻止新窗口请求` + probe `result:"blocked"`；Blob `<a download>` 点击 → 日志 `阻止下载请求` + probe `attempted:true` |
+| 麦克风未授权一律拒绝 | ✅ 通过 | 无权限页 `getUserMedia({audio:true})` → 日志 `权限请求：kind=microphone uri=https://wallpaper.local/ → 拒绝（permissions 未声明 microphone，默认拒绝）`；probe `{kind:"mic", status:"error", name:"NotAllowedError", message:"Permission denied"}` |
+| 外部网络未授权拦截 | ✅ 通过 | 无权限页 `fetch('http://127.0.0.1:18080/ping')` → 日志 `阻止外部网络请求…（未授予 network 权限）`；probe `status:"blocked", message:"TypeError: Failed to fetch"` |
+| 键盘权限页（`test_resource\step4-kb`，`permissions: ["keyboard"]`） | ✅ 通过 | 权限模型日志 `keyboard=true`（其余 false）；`InputRouter：键盘输入已启用（授权来源：wallpaper.json permissions 含 keyboard）`；桌面前台（`Progman`）按 F12：DOM 收到 `keydown/keyup`：`key="F12" code="F12" keyCode=123 trusted=false`（raw `key` 消息计数递增）；Shift+A：`Shift` down（shiftKey=true）→ `A` down（key="A", code="KeyA", keyCode=65, shiftKey=true）→ `A` up → `Shift` up（shiftKey=false） |
+| 键盘焦点离开桌面不转发 + 补发 KeyUp | ✅ 通过 | 桌面按 B 保持按下 → probe `keydown b`；Win+D 恢复窗口切走桌面（前台不再是桌面）→ probe 自动收到 `keyup b`（`ReleaseHeldKeys`）；随后真实 B 抬起不再产生孤儿事件；blocker 窗口为前台时按 F12 无任何新 key probe |
+| 键盘暂停门控 | ✅ 通过 | `WM_HOTKEY(id=3)` 暂停（`暂停状态聚合 paused=true reasons=[user]`）期间按 F12 无新 key probe；恢复（`paused=false reasons=[]`）后 F12 正常收到 keydown/keyup |
+| 无按键内容日志 | ✅ 通过 | InputRouter 键盘路径/WebPlayer key 分支均无日志输出（app.log 中按键值仅出现在本地测试页自身上报的 `probe` WARN 中，属测试资源）；代码审查确认 `LWP_INPUT_LOG=1` 也只记录鼠标 |
+| 麦克风+网络授权页（`test_resource\step4-mic`，`permissions: ["microphone","network"]`） | ✅ 通过 | 日志 `权限请求：kind=microphone uri=https://wallpaper.local/ → 允许（授权来源：permissions 含 microphone，且来源为虚拟主机）`；probe `mic status:"ok", tracks:1, label:"默认值 - 麦克风阵列 (Realtek(R) Audio)", sampleRate:48000`；每秒 `mic-level` 派生音量变化（0→0.117→0.055→0.078→0.023→0.031→0.109→0.008，AnalyserNode 可视化数据）；`network` 下 `fetch('http://127.0.0.1:18080/ping')` → probe `status:"ok", http:200, text:"pong"` |
+| 非虚拟主机来源麦克风拒绝 | ✅ 通过（纵深防御） | mic 页内嵌 `http://127.0.0.1:18080/iframe.html` 请求麦克风 → probe `mic-iframe result:"err:NotAllowedError"`（Chromium 跨源 iframe Permissions-Policy 先行拒绝）；宿主 handler 内 `IsWallpaperLocalUri` 对非 `https://wallpaper.local/` 来源的拒绝逻辑保留为纵深防御 |
+| 指针权限正向（`test_resource\step4-pointer`，`permissions: ["pointer"]`） | ✅ 通过 | 权限模型 `pointer=true keyboard=false`；桌面激活移动鼠标 → probe `pointer moves:1, x:640, y:400`（物理 1280,800）；同一页面按 F12 → `keys:0`（未授予 keyboard 不捕获） |
+| 默认 `demo-video` 包回归（`permissions: []`） | ✅ 通过 | 权限全 false + 安全策略日志；页面 `ready（v2）` → `state paused=false reasons=[]` → 页面加载成功 → `播放器内容已生效`（安全设置/权限门控不影响视频页渲染） |
+| Windows 麦克风隐私开关 Deny 路径 | ⚠️ 未实际切换 | 本机 `ConsentStore\microphone=Allow`、`NonPackaged` 共 34 项；成功获取麦克风已验证；OS 层拒绝时页面会收到 `NotAllowedError` 并上报，宿主日志记录拒绝/错误信息（WebView2 权限拒绝路径已在默认拒绝页验证），未物理切换系统隐私开关 |
+| 文件选择器/打印等浏览器 UI、WebSocket 屏蔽 | ⏸ 未单独测试 | 上下文菜单/DevTools/脚本对话框/状态栏/缩放已禁用；文件选择器/打印/全屏未逐一处理；WebSocket 屏蔽依赖同一 `WebResourceRequested` 过滤器（http/https 已实测正/负路径） |
+
 ---
 
 ## 5. 已知问题 / 待验证清单
@@ -382,14 +424,20 @@ LiveWallpaper\                   ← 仓库根目录
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
 - WebView2 内存占用偏高：Step 1 同条件基线 721MB（主进程 179MB + WebView2 子进程）、GPU 30.0%；mpv 同条件 404MB、GPU 16.0%。因此 `type: video` 已默认走 mpv；`type: web` 后续可按需优化（暂停/隐藏 WebView2、限帧/降分辨率）。
-- JS 事件协议 v2（Step 3）：宿主发送 `version: 2`、接受 1/2；已实现 `state`（含 `reasons`）、`properties`、`audio`、`system`；`media`/`pointer`/`key` 命名空间仅预留未实现；`system` 事件默认发给所有 ready 页面（仅含时间/电源/显示/会话/全屏布尔，不含前台进程名等隐私信息）；页面必须发送 `ready` 才接收宿主事件；`audio` 受 `system-audio` 权限门控；宿主侧使用 `common/json` 完整解析/序列化（非法/未知消息只告警不崩溃）。
-- **鼠标交互（Step 2）限制**：坐标换算当前为 per-monitor 布局（每显示器一个宿主窗口/播放器条目），跨屏 span/duplicate 未实现，多屏本机未实测；桌面图标命中测试在无法访问 explorer 进程时退化为“不跳过图标”（告警一次）、`SendMessageTimeout` 超时时保守按图标处理（不转发）；`LWP_INPUT_OVER_ICONS=1` 为临时环境变量开关（设置界面待 Step 5），开启后图标区域会同时转发给壁纸与桌面图标；`pointer` 权限暂未按 manifest 门控（Step 4 权限模型）；`CursorChanged` 的 `SetCursor` 为尽力而为（桌面 Shell 拥有命中窗口），已确认收到事件但光标形状跟随未单独人工确认；mpv 视频壁纸不接收鼠标输入；连续移动下 CPU 未单独采样（16ms 限速 + 默认不逐事件写日志，日志无刷屏）。
+- JS 事件协议 v2（Step 3/4）：宿主发送 `version: 2`、接受 1/2；已实现 `state`（含 `reasons`）、`properties`、`audio`、`system`、`key`（Step 4，仅 `keyboard` 权限且桌面激活时发送；页面另注入小脚本合成 DOM `KeyboardEvent`，`isTrusted=false`，不支持完整 IME/快捷键语义）；`media`/`pointer` 命名空间仅预留未实现；`system` 事件默认发给所有 ready 页面（仅含时间/电源/显示/会话/全屏布尔，不含前台进程名等隐私信息）；页面必须发送 `ready` 才接收宿主事件；`audio` 受 `system-audio` 权限门控、`key` 受 `keyboard` 权限门控；宿主侧使用 `common/json` 完整解析/序列化（非法/未知消息只告警不崩溃）。
+- **鼠标交互（Step 2）限制**：坐标换算当前为 per-monitor 布局（每显示器一个宿主窗口/播放器条目），跨屏 span/duplicate 未实现，多屏本机未实测；桌面图标命中测试在无法访问 explorer 进程时退化为“不跳过图标”（告警一次）、`SendMessageTimeout` 超时时保守按图标处理（不转发）；`LWP_INPUT_OVER_ICONS=1` 为临时环境变量开关（设置界面待 Step 5），开启后图标区域会同时转发给壁纸与桌面图标；`pointer` 权限已在 Step 4 生效（需 manifest 声明 `pointer`；单文件 `--wallpaper x.html` 无 manifest 默认不转发鼠标）；`CursorChanged` 的 `SetCursor` 为尽力而为（桌面 Shell 拥有命中窗口），已确认收到事件但光标形状跟随未单独人工确认；mpv 视频壁纸不接收鼠标输入；连续移动下 CPU 未单独采样（16ms 限速 + 默认不逐事件写日志，日志无刷屏）。
 - **Step 3 宿主服务限制**：
   - AudioBus：系统默认输出设备静音/音量为 0 时 loopback 抓到的是静音（本机默认静音，测试时临时解除到 10% 音量播放低幅 WAV 后恢复）；独占模式音频不经过 loopback；频谱幅值随系统音量变化；默认设备切换/失效重建为代码路径，未做真实硬件拔插验证；无设备时持续输出全 0 帧；采集线程 CPU 未单独采样（测试时主进程约 12% 单核 / 0.75% 全 16 核，含测试页 60fps Canvas，事件循环响应正常）。
   - SystemBus：全屏检测只看前台窗口且要求窗口矩形覆盖整块显示器（普通最大化窗口不暂停；后台置顶全屏/某一显示器全屏的细粒度规则未实现，任一前台全屏会暂停所有壁纸）；远程桌面未实测；真实电池供电未实测（通过 `LWP_TEST_ON_BATTERY=1` 测试开关模拟，真实插拔电源通过 `WM_POWERBROADCAST` 即时刷新）；真实锁屏未人工测试（通过 `WM_WTSSESSION_CHANGE` 消息注入验证）。
   - PropertyStore：无设置 UI（手改 `settings.json` 每 500ms 检测热更新，或代码 `SetValue`）；手改文件写到一半/损坏时解析失败不覆盖、告警一次并重试；非法值回退默认值并告警；无属性定义的壁纸不读写 settings.json。
   - 协议 v2：`media`/`pointer`/`key` 仅预留；`system` 事件不按权限门控（仅非敏感系统信息）；`audio` 要求 `system-audio`；页面需发送 `ready` 才接收事件；默认 `demo-video` 页只处理 `state`、忽略其他事件（属预期）。
-- 壁纸入口现支持壁纸包（`wallpaper.json`，含 `properties` 定义与 `requiredFiles`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；属性值持久化到 `%APPDATA%\LiveWallpaper\settings.json`（已实现），尚无设置界面。`permissions`：`system-audio` 已在 Step 3 生效（控制 audio 事件）；其余（`pointer`/`keyboard`/`microphone`/`network`）待 Step 4 统一权限模型（Step 2 鼠标转发暂未按 pointer 门控）。自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
+- 壁纸入口现支持壁纸包（`wallpaper.json`，含 `properties` 定义与 `requiredFiles`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；属性值持久化到 `%APPDATA%\LiveWallpaper\settings.json`（已实现），尚无设置界面。`permissions` 五项均已生效：`pointer`/`keyboard`/`microphone`/`network`/`system-audio`，默认全部拒绝；单文件自定义 HTML 与无 manifest 目录没有任何权限（需要指针/键盘/麦克风/网络请使用带 `permissions` 的包目录）。自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
+- **Step 4 权限模型与安全策略限制**：
+  - 权限唯一来源为 manifest（尚无设置 UI 覆盖开关；后续 UI 可在 `WallpaperPackage`/`Player` 权限层叠加用户开关；`LWP_INPUT_OVER_ICONS` 仍为临时环境变量）。
+  - 键盘：RawInput 被动捕获 + 协议 `key` + 注入的 DOM 适配脚本（`isTrusted=false`）；不追求完整浏览器快捷键/IME 组合输入语义：`VK_PROCESSKEY`/`VK_PACKET` 等 IME 键不转发，`key` 为基础 US 布局映射（字母考虑 Shift/Caps、数字/标点/功能键/方向键/小键盘），非 US 输入法/复杂文本未支持；只过滤不转发 Win 组合、Alt+Tab/Alt+F4/Alt+Esc、Ctrl+Shift+Esc（不拦截系统按键，系统照常收到）；仅前台窗口为 `Progman`/`WorkerW`（桌面激活）时转发，多屏全屏判定较粗（任一前台桌面）；按键内容永不写日志。
+  - 麦克风：依赖 Windows 隐私设置“允许桌面应用访问麦克风”；本机系统隐私当前为 Allow，未实际切换为 Deny 验证 OS 层拒绝（WebView2 权限拒绝 + 页面 `NotAllowedError` 日志已在默认拒绝页验证）；异源 iframe 被浏览器 Permissions-Policy 先拒绝，宿主 handler 的 `IsWallpaperLocalUri` 拒绝为非虚拟主机来源的纵深防御；不记录音频内容。
+  - 安全策略：顶层外链导航始终拒绝（即使授予 `network`）；外部 http/https/ws/wss 子资源未授权时返回 403（本地 HTTP 正/负路径已测）；WebSocket 拦截依赖同一 `WebResourceRequested` 过滤器，未单独测试；文件选择器（`<input type=file>`）/打印/全屏等浏览器 UI 未逐一处理（上下文菜单/DevTools/脚本对话框/状态栏/缩放已禁用）；下载/弹窗/外链导航默认拒绝已测。
+  - 已取消的外部导航会触发 `NavigationCompleted(isSuccess=false)`：已修复为不影响已活跃页面（仅首次加载失败回退演示动画）；日志仍会记录 `页面加载完成 isSuccess=false`，属被拦截导航的正常结果。
 - WebView2 `ProcessFailed` 与 mpv 异常退出/播放错误目前都只回退演示动画，不会自动重建控制器或重启 mpv；windowed hosting 未测试；多屏（每屏一个 WebView2 控制器 / 一个 mpv 进程）/经典路径未实测。
 - mpv 相关：只支持 `arguments` 的 `loop`/`muted`/`hwdec`/`mpvArgs`；除 H.264 外的编码（HEVC/AV1 等）与硬件解码组合未实测；`shinchiro` 构建通常为 GPL 许可，闭源分发前需评估或自建 LGPL 构建；`fetch_mpv.ps1` 需联网访问 GitHub（解压依赖 Windows 11 自带 `tar.exe` 或 7z）。
 - 本机用 `taskkill /F /IM explorer.exe` 时 Explorer 未自动拉起（手动启动后壁纸正常重建）；`Ctrl+Alt+Q` 仍被外部程序占用（`RegisterHotKey` 返回 1409），`Ctrl+Alt+R/P` 注册成功，热键逻辑同时用 `WM_HOTKEY` 注入验证。
@@ -412,9 +460,9 @@ LiveWallpaper\                   ← 仓库根目录
 
 目标：本地视频文件循环播放为桌面壁纸，低占用、能暂停、重启可恢复。
 
-> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**Step 2 已完成（见 4.13~4.14）**：`InputRouter` 用 RawInput 全局捕获鼠标 → 过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`。**Step 3 已完成（见 4.15~4.16）**：`PauseState` 聚合 user/fullscreen/battery/locked/remote 暂停原因；`SystemBus`（时间/电源/显示/全屏/锁屏/远程）；`AudioBus`（WASAPI loopback → 128 段频谱 ≈30Hz，`system-audio` 权限）；`PropertyStore`（`wallpaper.json properties` → `%APPDATA%\LiveWallpaper\settings.json`，手改热更新）；JS 事件协议 v2（`state/properties/audio/system`，完整 JSON 解析）。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
+> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**Step 2 已完成（见 4.13~4.14）**：`InputRouter` 用 RawInput 全局捕获鼠标 → 过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`。**Step 3 已完成（见 4.15~4.16）**：`PauseState` 聚合暂停原因；`SystemBus`；`AudioBus`（128 段频谱 ≈30Hz，`system-audio` 权限）；`PropertyStore`（settings.json 手改热更新）；JS 事件协议 v2（`state/properties/audio/system`）。**Step 4 已完成（见 4.17~4.18）**：manifest `permissions` 全部生效、默认拒绝（pointer/keyboard/microphone/network/system-audio）；键盘仅桌面激活时被动捕获并过滤系统键/IME，协议 `key` + 自动注入 DOM 适配脚本；麦克风经 `PermissionRequested` 仅虚拟主机+权限允许；WebView2 安全策略（外链导航/弹窗/下载/外部网络默认拒绝、禁用菜单/DevTools/脚本对话框）。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 5 多进程、UI 与生态**。
 >
-> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；交互壁纸鼠标响应 ✅（Step 2，Web 壁纸）；自动暂停策略（全屏/电池/锁屏/远程/手动聚合）✅（Step 3）；音频可视化/属性/系统信息 ✅（Step 3，协议 v2）；配置/规则界面 ⏳ 待 Step 5；键盘/麦克风 ⏳ 待 Step 4；多屏 ⏸ 本机硬件受限。
+> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；交互壁纸鼠标响应 ✅（Step 2，Web 壁纸，需 `pointer` 权限）；自动暂停策略（全屏/电池/锁屏/远程/手动聚合）✅（Step 3）；音频可视化/属性/系统信息 ✅（Step 3，协议 v2）；键盘交互/麦克风/权限模型与安全策略 ✅（Step 4）；配置/规则界面、多进程 UI ⏳ 待 Step 5；多屏 ⏸ 本机硬件受限。
 
 - **视频播放选型**（`type: web` 走 WebView2 + `<video>`；`type: video` 默认走 mpv 子进程；以下为演进方向）：
   1. **libmpv 子进程 + 自有窗口**（低占用/广编码优化后端）：独立进程，mpv 通过 `--wid=<hwnd>` 直接渲染到宿主窗口；IPC 用命名管道或 stdin/stdout JSON；关注参数 `hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`。注意 mpv 官方构建是 GPL，闭源分发需评估或自建 LGPL 构建。
@@ -496,17 +544,18 @@ LiveWallpaper\                   ← 仓库根目录
 - **视频后端（Step 1 决定）**：`type: video` 默认走 mpv 子进程（`--wid=<宿主HWND>` + `vo=gpu`/`gpu-context=d3d11` + `hwdec` + `panscan=1.0` + `loop-file=inf` + IPC 命名管道异步 JSON）；`type: web` 仍走同进程 WebView2 composition hosting（`<video>` 可用）；性能基线 mpv 明显低于 WebView2（见 4.12），默认 `demo-video` 包为 `type: web`（已升级协议 v2 演示兼容）。
 - Phase 1 内容运行时：WebView2 同进程 composition hosting（`ICoreWebView2CompositionController` + `put_RootVisualTarget` 挂到 `RenderHost` 创建的 overlay visual；`put_Bounds` 用物理像素）；mpv 在宿主窗口内创建子窗口并渲染，播放器 active 时由 `RenderHost::SetDemoContentEnabled(false)` 清空演示 visual 内容以露出 mpv 画面。
 - 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到壁纸包根目录（默认 `assets\wallpapers\demo-video\`）；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`；mpv 用 `--panscan=1.0` 等价铺满裁切。
-- **JS 事件协议 v2（Step 3 决定）**：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON；宿主发送 `version:2`、接收 `version:1/2`；宿主→JS 消息：`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`（3 位小数，约 30Hz）、`system{time,power,display,session,fullscreen}`（约 1Hz/变化）；JS→宿主：`ready`/`state`/`error`；页面 `ready` 后同步 state/properties/system，再推 audio；`media`/`pointer`/`key` 预留。宿主侧壁纸包、mpv IPC、协议 v2、settings.json 统一使用自研 `common\json`（解析 + 序列化；非法/未知消息只告警不崩溃）。
+- **JS 事件协议 v2（Step 3/4 决定）**：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON；宿主发送 `version:2`、接收 `version:1/2`；宿主→JS 消息：`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`（3 位小数，约 30Hz）、`system{time,power,display,session,fullscreen}`（约 1Hz/变化）、`key{event,key,code,keyCode,repeat,shiftKey,ctrlKey,altKey,metaKey}`（Step 4，需 `keyboard` 权限且仅桌面激活时发送）；JS→宿主：`ready`/`state`/`error`；页面 `ready` 后同步 state/properties/system，再推 audio；`media`/`pointer` 预留。宿主侧壁纸包、mpv IPC、协议 v2、settings.json 统一使用自研 `common\json`（解析 + 序列化；非法/未知消息只告警不崩溃）。
 - WebView2 SDK（1.0.4402.50）、mpv（`third_party\mpv`，当前 v0.42.0-269-gafd386480）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1`、`scripts\fetch_mpv.ps1` 与用户自行放置；mpv 运行时查找支持 `LWP_MPV` 覆盖。
 - 自定义壁纸入口：`--wallpaper <目录/wallpaper.json/单个HTML/单个视频>` 或 `LWP_WALLPAPER`（命令行优先），经 `WallpaperPackage` 校验后交给 `PlayerRegistry`；后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
-- **鼠标输入（Step 2 决定）**：`host/input_router` 在隐藏控制窗口注册 RawInput（`RIDEV_INPUTSINK`，被动不拦截）；过滤 = 播放器可交互（`AcceptsInput`）+ 未暂停 + 显示器内 + `WindowFromPoint` 根窗口为 `Progman`/`WorkerW` + 非桌面图标（跨进程 `LVM_HITTEST`，默认跳过；`LWP_INPUT_OVER_ICONS=1` 为临时开关）；屏幕物理坐标 → 显示器局部物理像素；纯移动 16ms 限速并由 `Tick()` 下一拍重取 `GetCursorPos`（规避 WM_INPUT 瞬间位置滞后），按下/抬起/滚轮不节流不丢；`InputEvent` 增加 `displayIndex/mouseButtons/modifiers`；`WebPlayer::OnInput` 映射 WebView2 `SendMouseInput`（MOVE/LEFT/RIGHT/MIDDLE DOWN/UP/WHEEL/LEAVE，`virtualKeys` 含鼠标键与 Shift/Ctrl，无 Alt 位）；`CursorChanged` 尽力 `SetCursor`；调试 `LWP_INPUT_LOG=1`；`pointer` 权限门控留到 Step 4。
+- **鼠标输入（Step 2 决定）**：`host/input_router` 在隐藏控制窗口注册 RawInput（`RIDEV_INPUTSINK`，被动不拦截）；过滤 = 播放器可交互（Step 4 起为 `AcceptsPointer()`，即 manifest 授予 `pointer`）+ 未暂停 + 显示器内 + `WindowFromPoint` 根窗口为 `Progman`/`WorkerW` + 非桌面图标（跨进程 `LVM_HITTEST`，默认跳过；`LWP_INPUT_OVER_ICONS=1` 为临时开关）；屏幕物理坐标 → 显示器局部物理像素；纯移动 16ms 限速并由 `Tick()` 下一拍重取 `GetCursorPos`（规避 WM_INPUT 瞬间位置滞后），按下/抬起/滚轮不节流不丢；`InputEvent` 增加 `displayIndex/mouseButtons/modifiers`；`WebPlayer::OnInput` 映射 WebView2 `SendMouseInput`（MOVE/LEFT/RIGHT/MIDDLE DOWN/UP/WHEEL/LEAVE，`virtualKeys` 含鼠标键与 Shift/Ctrl，无 Alt 位）；`CursorChanged` 尽力 `SetCursor`；调试 `LWP_INPUT_LOG=1`。
+- **权限模型与安全策略（Step 4 决定）**：权限唯一来源 = `wallpaper.json permissions`（默认全部拒绝）；App/WebPlayer 启动与权限决策日志记录授权来源，不含按键/音频内容。映射：`pointer` → `Player::AcceptsPointer()`（InputRouter 鼠标门控）；`keyboard` → `Player::AcceptsKeyboard()` + `App` 仅在有权限时调 `InputRouter::SetKeyboardEnabled(true)`（才注册 RawInput 键盘；仅桌面前台 `Progman`/`WorkerW` 且未暂停时转发；过滤 Win 组合/Alt+Tab/Alt+F4/Alt+Esc/Ctrl+Shift+Esc/VK_PROCESSKEY/VK_PACKET；退出转发时 `ReleaseHeldKeys` 补发 KeyUp；协议 `key` 广播 + 仅权限页注入 DOM 适配脚本，`isTrusted=false`；不记按键日志）；`microphone` → WebView2 `PermissionRequested`（仅虚拟主机来源 + 权限 ALLOW，`SavesInProfile=FALSE`；其余 DENY）；`network` → `WebResourceRequested` 外部网络门控（未授权 403）+ `LOCAL_NETWORK`/`LOOPBACK_NETWORK` 权限请求；`system-audio` → audio 事件。所有页面强制：顶层导航仅 `https://wallpaper.local/`、拒新窗口、取消下载、禁用上下文菜单/DevTools/脚本对话框/状态栏/缩放；取消外链导航导致的 `NavigationCompleted(isSuccess=false)` 不再把已活跃页面判为不可用。无设置 UI 覆盖开关（后续在 package/Player 权限层扩展）。
 - **自动暂停与宿主服务（Step 3 决定）**：`PauseState` 位掩码聚合 `user`/`fullscreen`/`battery`/`locked`/`remote`（任一即暂停，`ReasonsString` 固定顺序）；全屏规则 = 前台非 Shell/非本进程窗口矩形覆盖整块显示器；电池 = `ACLineStatus==0`；锁屏来自 WTS 消息；远程 = `SM_REMOTESESSION`；`LWP_TEST_ON_BATTERY=1` 仅作验证聚合的测试开关。`AudioBus` 仅在包声明 `system-audio` 时启动（WASAPI loopback，降混 48kHz 单声道，2048 点 FFT，128 段 20Hz–16kHz，dB 归一化 + 下降平滑，30ms 发布间隔/5ms 轮询约 30Hz，设备变化/失效重建，静音或无设备输出 0 帧）；`SystemBus` 主线程 500ms Poll + WTS/电源/显示消息即时刷新，约 1Hz/变化推 `system` 快照。`PropertyStore`：`wallpaper.json properties` 支持 `slider/color/dropdown/checkbox/text/file`，值存 `%APPDATA%\LiveWallpaper\settings.json`（`{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`），手改 500ms 热加载，原子写并保留其他壁纸/未知字段；无设置 UI 前用 `SetValue` 或手改文件。
 
 ---
 
 ## 9. 接手 checklist（下次会话/下一个接手人先做这些）
 
-1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\host\input_router.cpp`（RawInput 捕获/过滤/图标命中测试/坐标换算）、`src\host\audio_bus.cpp`（WASAPI loopback/重采样/FFT/128 段频谱）、`src\host\system_bus.cpp`（时间/电源/显示/全屏/锁屏/远程）、`src\core\wallpaper_package.{h,cpp}`（壁纸包与属性定义校验）、`src\core\pause_state.{h,cpp}`（暂停原因聚合）、`src\core\property_store.{h,cpp}`（settings.json 属性持久化）、`src\players\player.h`（Player 接口：生命周期 + 输入/属性/音频/系统事件）、`src\players\web\web_player.cpp`（WebView2 composition hosting + 协议 v2 + SendMouseInput/CursorChanged）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、暂停聚合、宿主服务编排）；
-2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\...` 测试 web/video 包（Step 3 验证用 `test_resource\step3-viz`，含 `system-audio` 权限与 6 种属性）；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；属性文件 `%APPDATA%\LiveWallpaper\settings.json`；
-3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 4（键盘与麦克风权限模型：manifest permissions 生效、键盘全局捕获+注入严格门控、WebView2 PermissionRequested 麦克风授权、安全测试）**；随后 Step 5 多进程与 UI；补测多屏与系统事件、真实设备切换/拔电/远程桌面；
-4. 阶段 A、Phase 1 MVP、**Step 1、Step 2 与 Step 3** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。
+1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\host\input_router.cpp`（鼠标/键盘 RawInput 捕获、权限门控、图标命中测试、坐标换算、键盘过滤与 KeyUp 释放）、`src\host\audio_bus.cpp`、`src\host\system_bus.cpp`、`src\core\wallpaper_package.{h,cpp}`（壁纸包/属性定义/permissions）、`src\core\pause_state.{h,cpp}`、`src\core\property_store.{h,cpp}`、`src\players\player.h`（Player 接口：生命周期 + 输入/属性/音频/系统事件 + AcceptsPointer/AcceptsKeyboard）、`src\players\web\web_player.cpp`（WebView2 composition hosting、协议 v2、权限/安全策略、SendMouseInput、键盘适配脚本）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、暂停聚合、宿主服务与权限编排）；
+2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\step4-*` 测试权限/键盘/麦克风/安全策略包（`step3-viz` 测试音频/属性；`--wallpaper x.html` 单文件默认无任何权限）；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；属性文件 `%APPDATA%\LiveWallpaper\settings.json`；
+3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 5（UI 进程/托盘/壁纸库/属性编辑/规则设置/播放器进程隔离/IPC/单实例自启动）**；补测多屏与系统事件、真实设备切换/拔电/远程桌面、Windows 麦克风隐私拒绝路径；
+4. 阶段 A、Phase 1 MVP、**Step 1、Step 2、Step 3 与 Step 4** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。

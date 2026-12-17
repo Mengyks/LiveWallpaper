@@ -70,6 +70,23 @@
 //    OnInput 调用 ICoreWebView2CompositionController::SendMouseInput 注入页面
 //    （MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE），并在 CursorChanged
 //    事件中尽力 SetCursor 跟随页面光标。
+//
+//  ---------------------------------------------------------------------------
+//  权限模型与安全策略（Step 4）
+//  ---------------------------------------------------------------------------
+//    壁纸页面视为不可信内容；权限只来自 wallpaper.json 的 permissions（默认全部拒绝）：
+//      pointer      → AcceptsPointer()：InputRouter 仅在此权限下转发鼠标
+//      keyboard     → AcceptsKeyboard()：InputRouter 仅在此权限下转发键盘；
+//                     本类在页面注入键盘适配脚本，把协议 v2 `key` 消息合成为 DOM KeyboardEvent
+//      microphone   → PermissionRequested：仅虚拟主机来源 + 此权限时允许 MICROPHONE，其余拒绝
+//      network      → 允许外部 http/https/ws/wss 资源请求与 LOCAL/LOOPBACK_NETWORK 权限；否则拦截（403）
+//      system-audio → 允许推送 audio 频谱事件（Step 3）
+//    所有页面统一启用的安全策略：
+//      - 顶层导航仅允许 https://wallpaper.local/（外链导航一律取消）
+//      - 新窗口（window.open）一律拒绝（NewWindowRequested Handled=TRUE）
+//      - 下载一律取消（DownloadStarting Cancel=TRUE）
+//      - 禁用上下文菜单 / DevTools / 脚本对话框 / 状态栏 / 缩放
+//      - Web 消息保持启用（协议 v2 需要）；不记录按键内容/音频内容；仅记录授权/拒绝来源
 // ============================================================================
 
 #pragma once
@@ -127,9 +144,12 @@ public:
     void SetPaused(bool paused, std::string_view reason = {}) override;
     bool IsPaused() const override { return paused_; }
 
-    // Web 页面可以接收交互输入（Step 2）：InputRouter 把归一化后的鼠标事件转给 OnInput，
-    // 这里再调用 WebView2 的 SendMouseInput 注入页面（MOVE/DOWN/UP/WHEEL/LEAVE）。
-    bool AcceptsInput() const override { return true; }
+    // Step 4 权限模型：是否授权接收指针/键盘输入（来自 wallpaper.json permissions，默认拒绝）
+    bool AcceptsPointer() const override { return pointerAllowed_; }
+    bool AcceptsKeyboard() const override { return keyboardAllowed_; }
+
+    // 宿主输入事件（Step 2 鼠标 / Step 4 键盘）：鼠标调 SendMouseInput 注入页面；
+    // 键盘以协议 v2 `key` 消息广播给已授权页面（适配脚本再合成 DOM KeyboardEvent）。
     void OnInput(const InputEvent& event) override;
 
     // Step 3 宿主服务事件：
@@ -166,6 +186,12 @@ private:
         bool audioLogged = false;                        // 开始推送 audio 频谱的日志只记一次
         bool audioFailLogged = false;                    // audio 发送失败只记一次
         bool systemLogged = false;                       // 开始推送 system 状态的日志只记一次
+        bool keyboardFailLogged = false;                 // key 发送失败只记一次（不记录按键内容）
+        // 安全策略拦截日志：每类只记一次，避免恶意页面刷屏
+        bool blockedNavLogged = false;                   // 外链导航被拒
+        bool blockedWindowLogged = false;                // 新窗口被拒
+        bool blockedDownloadLogged = false;              // 下载被拒
+        bool blockedNetworkLogged = false;               // 外部网络请求被拒
     };
 
     // 按显示器下标查找记录（异步回调里不保存裸指针，避免 DetachAll/erase 后悬空）
@@ -201,7 +227,12 @@ private:
     std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
     bool paused_ = false;          // 当前暂停状态（跨页面重建保留，页面 ready 时同步）
     std::string pauseReasons_;     // 当前暂停原因 CSV（跨重挂保留；state.reasons 用）
-    bool systemAudioAllowed_ = false;  // 当前壁纸包是否声明 system-audio 权限（决定是否投递 audio）
+    // Step 4 权限模型：来自 wallpaper.json permissions（默认全部拒绝）
+    bool pointerAllowed_ = false;      // pointer：InputRouter 是否转发鼠标
+    bool keyboardAllowed_ = false;     // keyboard：是否转发键盘 + 注入键盘适配脚本
+    bool microphoneAllowed_ = false;   // microphone：是否允许 WebView2 麦克风权限请求
+    bool networkAllowed_ = false;      // network：是否允许外部网络资源请求
+    bool systemAudioAllowed_ = false;  // system-audio：是否投递 audio 频谱事件
     bool hasProperties_ = false;       // 是否已收到属性值（App 在属性定义非空时推送）
     core::PropertyValues propertyValues_;  // 最近一次属性值（页面 ready 时补发）
     bool hasSystemState_ = false;      // 是否已有系统状态快照

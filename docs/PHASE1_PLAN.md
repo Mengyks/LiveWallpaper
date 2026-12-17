@@ -5,6 +5,7 @@
 > Step 1 已完成（2026-12-17）：壁纸包 + Player 抽象 + mpv 视频播放器，验证记录与性能基线见 HANDOFF.md 4.11~4.12
 > Step 2 已完成（2026-12-17）：InputRouter 鼠标交互转发，验证记录见 HANDOFF.md 4.13~4.14
 > Step 3 已完成（2026-12-17）：AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停，验证记录见 HANDOFF.md 4.15~4.16
+> Step 4 已完成（2026-12-17）：权限模型（pointer/keyboard/microphone/network/system-audio）与 WebView2 安全策略，验证记录见 HANDOFF.md 4.17~4.18
 > 仓库：https://github.com/Mengyks/LiveWallpaper
 > 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
 
@@ -177,10 +178,17 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
   - 采用后者且严格限制：仅 `keyboard` 权限 + 桌面处于激活状态时捕获；不拦截系统快捷键/输入法/组合键（Alt+Tab、Win、Ctrl+Alt+Del 等）；只在桌面激活期间工作；不做任何按键日志；默认关闭。
   - 处理多语言/输入法与 keydown/keyup 语义，明确键盘交互只针对 opt-in 壁纸。
 
+**落地情况（2026-12-17 完成）**：
+- **权限模型**：唯一来源为 `wallpaper.json permissions`，默认全部拒绝；App 启动日志输出权限摘要与授权来源，权限请求/安全拦截日志记录允许/拒绝原因（不记录按键内容/音频内容）。`Player::AcceptsPointer()/AcceptsKeyboard()` 按 manifest 权限返回；InputRouter 鼠标转发要求 `pointer`；单文件 `--wallpaper x.html` 默认无任何权限。
+- **键盘**：`App` 仅在有 `keyboard` 权限时 `InputRouter::SetKeyboardEnabled(true)`（才注册 RawInput 键盘，被动捕获不拦截）；仅当前台窗口为 `Progman`/`WorkerW`（桌面激活）且未暂停时转发；过滤 Win 键/组合、Alt+Tab/Alt+F4/Alt+Esc、Ctrl+Shift+Esc、`VK_PROCESSKEY`/`VK_PACKET`（IME）；暂停/切走桌面/关闭权限/重挂时补发 KeyUp；协议 v2 新增 `key` 消息（`event/key/code/keyCode/repeat/shiftKey/ctrlKey/altKey/metaKey`），仅 keyboard 权限页面注入 DOM 适配脚本合成 `KeyboardEvent`（`isTrusted=false`，不追求完整 IME/快捷键语义）；不记录任何按键内容日志。
+- **麦克风**：WebView2 `add_PermissionRequested`：`MICROPHONE` 仅虚拟主机来源（`https://wallpaper.local/`）+ manifest 权限时 `ALLOW`，其余 `DENY`，`SavesInProfile=FALSE`；`LOCAL_NETWORK`/`LOOPBACK_NETWORK` 按 `network` 权限；页面使用标准 `getUserMedia({audio:true})`，Windows 隐私“允许桌面应用访问麦克风”仍生效；页面/宿主日志对拒绝与错误给出可理解原因（不含音频内容）。
+- **安全策略**：所有页面禁用上下文菜单/DevTools/脚本对话框/状态栏/缩放；`NavigationStarting` 仅允许 `https://wallpaper.local/`（外链一律取消）；`NewWindowRequested` 拒绝；`DownloadStarting` 取消；`WebResourceRequested` 外部 http/https/ws/wss 未授予 `network` 时返回 403。修复被取消外链导航导致的 `NavigationCompleted(isSuccess=false)` 不再把已活跃页面判为不可用。
+- 验证摘要：默认拒绝页（`step4-security`）外链导航/弹窗/下载/外网/麦克风全部被拒且无权限输入计数全 0；键盘页（`step4-kb`）F12/Shift+A DOM 事件正确、焦点离开桌面自动补发 KeyUp、暂停期间不转发、其他窗口焦点不转发；麦克风页（`step4-mic`）获得麦克风（1 轨 48kHz）且派生音量随环境声变化、`network` 下本地 HTTP fetch 成功、异源 iframe 麦克风 NotAllowedError；指针页（`step4-pointer`）`pointer` 权限正向移动生效且键盘未授权不转发；默认 `demo-video` 回归通过。未实测：Windows 隐私 Deny 切换、WebSocket 屏蔽、文件选择器/打印等浏览器 UI。详见 HANDOFF.md 4.17~4.18。
+
 **验收标准**
-- [ ] 带麦克风权限的测试页能弹出/获得麦克风并随声音可视化；未声明权限或非虚拟主机来源一律拒绝；关闭 Windows 麦克风权限时日志给出可理解错误。
-- [ ] 带键盘权限的测试页能在桌面激活时收到键盘事件（可映射到画面变化）；在其他应用输入/焦点不在桌面时不会收到。
-- [ ] 无权限壁纸无法触发鼠标外输入；安全测试（外链导航、弹窗、下载、mic 请求）默认被拒绝。
+- [x] 带麦克风权限的测试页能弹出/获得麦克风并随声音可视化；未声明权限或非虚拟主机来源一律拒绝；关闭 Windows 麦克风权限时日志给出可理解错误（授权成功路径与 manifest 默认拒绝 NotAllowedError 日志已验证；OS 隐私 Deny 切换未实测）。
+- [x] 带键盘权限的测试页能在桌面激活时收到键盘事件（可映射到画面变化）；在其他应用输入/焦点不在桌面时不会收到。
+- [x] 无权限壁纸无法触发鼠标外输入；安全测试（外链导航、弹窗、下载、mic 请求）默认被拒绝。
 
 ---
 
