@@ -1,14 +1,29 @@
 // ============================================================================
-//  LiveWallpaper 入口（阶段 A：模块化收口）
+//  LiveWallpaper 入口（Win32 可执行程序入口 wWinMain）
+//
+//  程序从启动到显示出壁纸的完整路径（先看这里建立全局印象）：
+//    wWinMain
+//      → 设置 DPI 感知、初始化 COM、启动日志
+//      → core::RunApp(instance)
+//          → App::Run()                        [src/core/app.cpp]
+//              → RenderHost::Init()            D3D11 设备 + DXGI + DComp
+//              → DesktopLayer::Initialize()    注册宿主窗口类
+//              → WebPlayer::Start()            启动 WebView2 环境（异步）
+//              → 创建隐藏控制窗口、注册热键/定时器
+//              → RebuildDesktop()              探测桌面结构、创建宿主窗口、挂载画面
+//              → 消息循环（渲染定时器 16ms / 看门狗 500ms / 窗口消息）
+//              → 退出清理
 //
 //  模块划分：
-//    common/log         最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
-//    host/desktop_layer 桌面挂载层：桌面结构探测、宿主窗口挂载、z 序看门狗
-//    host/render_host   DComp 渲染宿主：D3D11 设备、组合交换链、visual
-//    core/app           主服务：控制窗口、热键、定时器、恢复逻辑
+//    common/log               最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
+//    host/desktop_layer       桌面挂载层：HWND 树操作、z 序看门狗（窗口挂到图标层下方）
+//    host/render_host         DComp 渲染宿主：D3D11/DXGI/DComp、组合交换链、visual 树
+//    players/web/web_player   WebView2 composition hosting 播放器（同进程）
+//    core/app                 主服务：控制窗口、消息分发、定时器、恢复逻辑
 //
-//  当前画面仍是清屏色演示动画（Phase 1 替换为视频壁纸）。
-//  全局热键：Ctrl+Alt+Q 退出、Ctrl+Alt+R 强制重新挂载。
+//  全局热键：
+//    Ctrl+Alt+Q  退出程序（销毁宿主窗口，桌面恢复原样）
+//    Ctrl+Alt+R  强制重新挂载（测试恢复逻辑，不用重启 explorer）
 // ============================================================================
 
 #include "common/log.h"
@@ -16,18 +31,30 @@
 
 #include <windows.h>
 
+// Windows 桌面程序的入口。参数：
+//   instance : 当前进程的实例句柄（注册窗口类/创建窗口时要用到）
+//   其余三个参数本程序用不到
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
 {
-    // Per-Monitor V2 DPI 感知：显示器矩形、窗口尺寸都按物理像素（DComp 也按物理像素合成）
+    // 1) Per-Monitor V2 DPI 感知：
+    //    告诉系统“我自己处理 DPI 缩放”，这样显示器矩形、窗口尺寸、GetClientRect 等
+    //    拿到的都是物理像素（例如 2560×1600），而不是被系统虚拟化成逻辑像素（1280×800）。
+    //    DComp/WebView2 的 put_Bounds 也按物理像素传入。
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
-    // 初始化 COM（DComp/DXGI 需要）
+    // 2) 初始化 COM（单线程单元 STA）：
+    //    DirectComposition、WebView2 的异步回调都依赖 COM；必须在主线程调用。
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
+    // 3) 日志：写 %LOCALAPPDATA%\LiveWallpaper\logs\app.log
+    //    Init 内部会创建目录、必要时轮转旧日志；Shutdown 关闭文件。
     lwp::log::Init();
-    const int exitCode = lwp::core::RunApp(instance);
-    lwp::log::Shutdown();
 
+    // 4) 进入主服务（内部包含消息循环，返回时表示程序要退出了）
+    const int exitCode = lwp::core::RunApp(instance);
+
+    // 5) 收尾：关闭日志、反初始化 COM
+    lwp::log::Shutdown();
     CoUninitialize();
     return exitCode;
 }

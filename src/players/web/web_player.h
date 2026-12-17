@@ -1,3 +1,55 @@
+// ============================================================================
+//  players/web/web_player —— 同进程 WebView2 视频壁纸播放器
+//
+//  为什么用 WebView2 的 composition hosting（视觉托管）而不是 windowed 模式：
+//    - windowed：CreateCoreWebView2Controller(hwnd) 会在宿主窗口里创建一个子 HWND，
+//      它要参与 HWND z 序，还会和宿主窗口的 WS_EX_LAYERED + DComp 内容打架；
+//    - composition：CreateCoreWebView2CompositionController(hwnd) 不创建子窗口，
+//      而是让 WebView2 把自己的 DComp visual 树挂到我们提供的 IDCompositionVisual 上。
+//      这样 WebView2 画面只是 RenderHost visual 树里的一个子图层：
+//        宿主窗口(HWND 树) → DComp target → 演示 visual → overlay visual → WebView2 画面
+//      HWND 层完全不需要为 WebView2 改动。
+//
+//  ---------------------------------------------------------------------------
+//  WebView2 的几个角色（不要和 HWND 混淆）
+//  ---------------------------------------------------------------------------
+//    ICoreWebView2Environment        ：浏览器进程/配置/用户数据目录，整个进程共享一个
+//    ICoreWebView2CompositionController：每台显示器一个的“视觉控制器”，负责绑定 visual、
+//                                        输入转发、RootVisualTarget 等
+//    ICoreWebView2Controller         ：同一个控制器对象同时实现的通用接口（Q I 得到），
+//                                        负责 Bounds / IsVisible / Close
+//    ICoreWebView2                   ：网页本身（导航、事件、设置）；SetVirtualHostNameToFolderMapping
+//                                        在扩展接口 ICoreWebView2_3 上
+//
+//  ---------------------------------------------------------------------------
+//  一次挂载的异步状态机（所有回调都回到 UI 线程，靠消息循环派发）
+//  ---------------------------------------------------------------------------
+//    Start(assetDir)  → envRequested_=true，发起环境创建
+//        环境回调成功 → envReady_=true → 对所有先到的 Attach 条目发起 CreateController
+//        环境回调失败 → envFailed_=true（上层保持演示动画兜底）
+//
+//    Attach(index, hwnd, rect, overlayVisual, dcomp)
+//        → 记录 DisplayEntry（保存 HWND、显示器矩形、overlay visual、DComp 设备）
+//        → 若环境已就绪立即 CreateController；否则等环境回调里补发
+//
+//    CreateController
+//        → env3->CreateCoreWebView2CompositionController(hwnd, 回调)
+//        → 回调 OnControllerCreated：
+//             QI 到 ICoreWebView2Controller
+//             put_RootVisualTarget(overlayVisual) → dcomp->Commit()
+//             put_Bounds(物理像素) / put_IsVisible(TRUE)
+//             get_CoreWebView2 → QI ICoreWebView2_3 → 虚拟主机映射
+//             add_NavigationCompleted（成功 → active，通知上层可停演示动画）
+//             add_ProcessFailed（失败 → 回退演示动画）
+//             Navigate("https://wallpaper.local/index.html")
+//
+//    DetachAll（宿主重建 / Explorer 重启 / 退出）
+//        → 逐个 CloseEntry：解绑事件、清空 RootVisualTarget、Close 控制器、释放 ComPtr
+//
+//  MVP 阶段只加载本地 index.html + <video>，不包含 JS 消息桥；后续事件协议直接加在
+//  webview 上（postMessage / webMessageReceived）即可。
+// ============================================================================
+
 #pragma once
 
 #include <windows.h>
@@ -18,7 +70,7 @@ class WebPlayer
 {
 public:
     WebPlayer() = default;
-    ~WebPlayer();
+    ~WebPlayer();  // 析构时 Shutdown
 
     WebPlayer(const WebPlayer&) = delete;
     WebPlayer& operator=(const WebPlayer&) = delete;
@@ -26,48 +78,61 @@ public:
     // 启动并异步创建 WebView2 环境；assetDir 为虚拟主机根目录（包含 index.html 与视频文件）。
     // 返回 false 表示同步调用失败；异步失败会写日志并保持未就绪状态。
     bool Start(const std::wstring& assetDir);
-    // 关闭所有控制器与 WebView2 环境（退出时调用）
+
+    // 关闭所有控制器与 WebView2 环境（退出时调用；幂等）
     void Shutdown();
 
-    // 为某台显示器创建 WebView2 控制器并挂到指定 DComp visual（异步完成）
+    // 为某台显示器创建 WebView2 控制器并挂到指定 DComp visual（异步完成）。
+    // rootVisual 必须来自同一个 dcomp 设备，且已在 visual 树中（RenderHost::CreateOverlayVisual）。
     void Attach(std::size_t displayIndex, HWND hwnd, const RECT& monitorRect,
                 IDCompositionVisual* rootVisual, IDCompositionDevice* dcomp);
+
+    // 卸载所有显示器的控制器（宿主窗口重建/销毁前调用；保留 WebView2 环境以便快速重绑）
     void DetachAll();
 
-    // 至少一台显示器已成功加载页面（此时可暂停底层演示动画）
+    // 至少一台显示器已成功加载页面（此时 App 会暂停底层演示动画的 Present）
     bool HasActiveContent() const { return activeCount_ > 0; }
 
 private:
+    // 每台显示器一条记录（生命周期与对应宿主窗口绑定）
     struct DisplayEntry
     {
-        std::size_t index = 0;
-        HWND hwnd = nullptr;
-        RECT rect = {};
-        Microsoft::WRL::ComPtr<IDCompositionVisual> rootVisual;
-        Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp;
+        std::size_t index = 0;  // 显示器下标（与 monitor 列表一致）
+        HWND hwnd = nullptr;    // 宿主窗口（parentWindow；窗口销毁后此控制器必须关闭）
+        RECT rect = {};         // 显示器物理像素矩形（put_Bounds 用其宽高）
+        // 用 ComPtr 持有引用：即使 App 先释放了 RenderHost 的槽位，只要这里还没清，
+        // visual/dcomp 对象仍然存活，避免回调里访问悬空对象。
+        Microsoft::WRL::ComPtr<IDCompositionVisual> rootVisual;  // 默认宿主 visual 的叠加层
+        Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp;       // 设置 RootVisualTarget 后要 Commit
         Microsoft::WRL::ComPtr<ICoreWebView2CompositionController> compController;
-        Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller;
-        Microsoft::WRL::ComPtr<ICoreWebView2> webview;
-        EventRegistrationToken navToken = {};
-        EventRegistrationToken processFailedToken = {};
-        bool controllerRequested = false;
-        bool active = false;
+        Microsoft::WRL::ComPtr<ICoreWebView2Controller> controller;  // compController QI 得到
+        Microsoft::WRL::ComPtr<ICoreWebView2> webview;               // CoreWebView2 对象
+        EventRegistrationToken navToken = {};            // NavigationCompleted 事件订阅令牌
+        EventRegistrationToken processFailedToken = {};  // ProcessFailed 事件订阅令牌
+        bool controllerRequested = false;                // 是否已发起控制器创建（防重复发起）
+        bool active = false;                             // 页面是否加载成功（计入 activeCount_）
     };
 
+    // 按显示器下标查找记录（异步回调里不保存裸指针，避免 DetachAll/erase 后悬空）
     DisplayEntry* FindEntry(std::size_t displayIndex);
+    // 环境就绪后，给所有尚未发起创建的条目补发控制器创建
     void CreateControllersWhenReady();
+    // 发起 CreateCoreWebView2CompositionController（异步）
     void CreateController(DisplayEntry& entry);
+    // 控制器创建完成回调：绑定 visual、设置尺寸、注册事件、导航
     void OnControllerCreated(std::size_t displayIndex, ICoreWebView2CompositionController* comp);
+    // 维护 active 状态与 activeCount_（页面成功加载/进程失败/关闭时调用）
     void SetEntryActive(DisplayEntry& entry, bool active);
+    // 关闭并释放一个条目的所有 WebView2 资源
     void CloseEntry(DisplayEntry& entry);
 
-    Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;
-    bool envRequested_ = false;
-    bool envReady_ = false;
-    bool envFailed_ = false;
-    std::wstring assetDir_;
-    std::vector<std::unique_ptr<DisplayEntry>> entries_;
-    std::size_t activeCount_ = 0;
+    Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;  // 浏览器环境（进程内共享）
+    bool envRequested_ = false;  // 是否已发起环境创建（防重复）
+    bool envReady_ = false;      // 环境已就绪
+    bool envFailed_ = false;     // 环境创建失败（保持演示动画兜底）
+    std::wstring assetDir_;      // 本地壁纸资源目录（映射为 https://wallpaper.local/）
+    std::vector<std::unique_ptr<DisplayEntry>> entries_;  // 每台显示器一条
+    std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
 };
 
 }  // namespace lwp::players

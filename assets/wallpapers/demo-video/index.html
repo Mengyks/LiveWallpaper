@@ -1,10 +1,23 @@
 <!doctype html>
+<!--
+  LiveWallpaper MVP 视频壁纸页面
+  由 WebPlayer 通过虚拟主机 https://wallpaper.local/index.html 加载。
+  说明：
+    - autoplay：页面加载后自动开始播放（Chromium 要求 muted 才允许自动播放）
+    - loop：播放结束后无缝循环
+    - muted：静音（壁纸不需要声音，也是自动播放的前提）
+    - playsinline：不在独立播放器中弹出，画面留在页面内
+    - object-fit: cover：保持视频比例铺满整个屏幕（相当于 CSS 版的“填充/裁切”）
+      显示器 2560×1600（16:10）播放 16:9 视频时上下左右按比例裁切，不拉伸变形
+    - 当前阶段不含 JS 事件逻辑（后续再通过 WebView2 postMessage 桥接暂停/光标等事件）
+-->
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LiveWallpaper Video</title>
   <style>
+    /* 页面本身铺满整个 WebView 视口，去掉默认边距与滚动条，底色黑色避免视频加载前闪白 */
     html, body {
       margin: 0;
       width: 100%;
@@ -12,6 +25,7 @@
       overflow: hidden;
       background: #000;
     }
+    /* 视频固定覆盖整个屏幕；100vw/100vh 等于 WebView2 的视口大小（显示器物理像素） */
     video {
       position: fixed;
       inset: 0;
@@ -23,6 +37,7 @@
   </style>
 </head>
 <body>
+  <!-- 视频源：与 index.html 同目录的 video.mp4（通过虚拟主机映射到本地文件） -->
   <video id="wallpaper" src="video.mp4" autoplay loop muted playsinline preload="auto" disablepictureinpicture></video>
 </body>
 </html>

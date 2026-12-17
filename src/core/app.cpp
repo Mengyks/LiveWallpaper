@@ -1,3 +1,59 @@
+// ============================================================================
+//  core/app 实现 —— 主服务（同进程 MVP 阶段）
+//
+//  这个文件是整个程序的“总线”：它不关心具体 API 细节，只负责编排
+//  DesktopLayer（HWND/桌面挂载）、RenderHost（D3D/DComp 演示画面）、
+//  WebPlayer（WebView2 视频壁纸）三个模块，并处理定时器与系统事件。
+//
+//  ---------------------------------------------------------------------------
+//  1. 窗口与线程模型
+//  ---------------------------------------------------------------------------
+//    - 整个程序只有主线程（UI 线程），没有自己开线程；
+//      D3D/DComp/WebView2 的异步回调都通过消息循环回到主线程执行。
+//    - 两类窗口：
+//        a) 控制窗口（LWPController）：隐藏的顶层窗口。
+//           负责收 TaskbarCreated 广播（只发给顶层窗口）、热键、定时器、
+//           WM_DISPLAYCHANGE、WM_POWERBROADCAST、WM_WTSSESSION_CHANGE。
+//        b) 宿主窗口（LWPHostWindow，由 DesktopLayer 创建）：
+//           每个显示器一个，WS_CHILD 挂在 Progman（或经典 WorkerW）下，
+//           画面上屏靠 RenderHost 的 DComp visual 树 + WebPlayer 的 WebView2。
+//
+//  ---------------------------------------------------------------------------
+//  2. 两个定时器
+//  ---------------------------------------------------------------------------
+//    - 16ms 渲染定时器（kTimerRender）：
+//        WebView2 页面未激活时调用 RenderHost::RenderFrame() 画演示动画；
+//        页面加载成功后 OnRenderTimer 直接 return，不再 Present 底层交换链（省电）。
+//    - 500ms 看门狗（kTimerWatchdog）：
+//        1) 图形设备没就绪 → 重试 RenderHost::Init()
+//        2) 设备丢失（Present 检测到）→ 重建图形设备并重新挂载
+//        3) 挂载失效（窗口没了/父窗口变了/DefView 没了）→ 重建全部壁纸窗口
+//        4) 挂载仍有效 → EnsureZOrder() 检查并修复 z 序/WorkerW
+//
+//  ---------------------------------------------------------------------------
+//  3. 挂载顺序（RebuildDesktop）与卸载顺序（TeardownDesktop）
+//  ---------------------------------------------------------------------------
+//    挂载：
+//      DesktopLayer::Setup（探测桌面结构 + 创建宿主窗口并挂到 DefView 下方）
+//        → RenderHost::BindAll（给每个窗口建交换链 + 演示 visual，Commit）
+//        → 每个显示器：RenderHost::CreateOverlayVisual（叠加 visual）
+//          → WebPlayer::Attach（异步创建 WebView2 控制器，挂到 overlay 上）
+//    卸载（反序）：
+//      WebPlayer::DetachAll（关闭 WebView2，断开 visual）
+//        → RenderHost::UnbindAll（释放 visual/交换链）
+//        → DesktopLayer::Teardown（销毁宿主窗口）
+//
+//  ---------------------------------------------------------------------------
+//  4. 兜底（失败时不弄坏桌面）
+//  ---------------------------------------------------------------------------
+//    - 图形初始化失败：报错退出，不创建/触碰任何桌面窗口；
+//    - DesktopLayer::Setup / RenderHost::BindAll 失败：各自完整回滚，看门狗重试；
+//    - WebView2 不可用、页面加载失败、进程异常、视频文件缺失：
+//      保留/恢复 RenderHost 的清屏色演示动画；
+//    - WebView2 页面加载成功：跳过演示动画 Present，避免无谓占用；
+//    - 退出：销毁宿主窗口、关闭 WebView2、释放 COM 图形资源，桌面恢复原样。
+// ============================================================================
+
 #include "core/app.h"
 
 #include "common/log.h"
@@ -5,7 +61,7 @@
 #include "host/render_host.h"
 #include "players/web/web_player.h"
 
-#include <wtsapi32.h>
+#include <wtsapi32.h>  // WTSRegisterSessionNotification / WM_WTSSESSION_CHANGE
 
 #include <filesystem>
 #include <string_view>
@@ -14,17 +70,21 @@
 namespace lwp::core {
 namespace {
 
-constexpr wchar_t kCtrlClassName[] = L"LWPController";
-constexpr wchar_t kCtrlWindowTitle[] = L"LiveWallpaperController";
+constexpr wchar_t kCtrlClassName[] = L"LWPController";          // 控制窗口类名
+constexpr wchar_t kCtrlWindowTitle[] = L"LiveWallpaperController";  // 控制窗口标题（调试查找方便）
 
-constexpr UINT_PTR kTimerRender = 1;
-constexpr UINT_PTR kTimerWatchdog = 2;
-constexpr UINT kHotkeyQuit = 1;
-constexpr UINT kHotkeyReattach = 2;
+// 定时器 ID（同一个窗口的多个 WM_TIMER 用 wParam 区分）
+constexpr UINT_PTR kTimerRender = 1;    // 16ms：演示动画渲染
+constexpr UINT_PTR kTimerWatchdog = 2;  // 500ms：巡检/修复/重试
 
-constexpr UINT kRenderIntervalMs = 16;
-constexpr UINT kWatchdogIntervalMs = 500;
+// 热键 ID（WM_HOTKEY 的 wParam）
+constexpr UINT kHotkeyQuit = 1;      // Ctrl+Alt+Q 退出
+constexpr UINT kHotkeyReattach = 2;  // Ctrl+Alt+R 强制重挂
 
+constexpr UINT kRenderIntervalMs = 16;    // 约 60fps（+ Present 垂直同步节流）
+constexpr UINT kWatchdogIntervalMs = 500; // 每 0.5 秒检查一次
+
+// 主服务对象：把挂载层、渲染宿主、WebView2 播放器串起来
 class App
 {
 public:
@@ -37,6 +97,7 @@ public:
     int Run();
 
 private:
+    // 控制窗口过程（消息分发）
     static LRESULT CALLBACK CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     bool RegisterCtrlClass();
@@ -44,30 +105,33 @@ private:
     void OnCtrlDestroy(HWND hwnd);
     void StartWebPlayer();
 
-    bool RebuildDesktop();
-    void TeardownDesktop();
+    bool RebuildDesktop();        // 卸载旧的 → 重新探测/挂载 → 绑定渲染与 WebView2
+    void TeardownDesktop();       // 反序卸载：WebPlayer → RenderHost → DesktopLayer
     bool DesktopStillValid() const;
-    void RecoverDesktop(std::string_view reason);
-    void OnHostWindowDestroyed(HWND hwnd);
+    void RecoverDesktop(std::string_view reason);  // 系统事件后的“检查并修复或重建”
+    void OnHostWindowDestroyed(HWND hwnd);         // DesktopLayer 外部销毁回调
 
-    void OnRenderTimer();
-    void OnWatchdogTimer();
-    void OnGraphicsLost();
-    void LogGraphicsRetryFailure(HRESULT hr);
+    void OnRenderTimer();         // 16ms
+    void OnWatchdogTimer();       // 500ms
+    void OnGraphicsLost();        // 图形设备丢失后的重建
+    void LogGraphicsRetryFailure(HRESULT hr);  // 重试失败日志节流
 
-    HINSTANCE instance_ = nullptr;
-    HWND ctrl_ = nullptr;
-    host::DesktopLayer layer_;
-    host::RenderHost renderer_;
-    players::WebPlayer webPlayer_;
-    UINT taskbarCreatedMsg_ = 0;
-    bool sessionNotifyRegistered_ = false;
-    bool graphicsReady_ = false;
-    bool graphicsRetryLogged_ = false;
-    bool attachFailLogged_ = false;
-    bool webPlayerEnabled_ = false;
+    HINSTANCE instance_ = nullptr;   // 进程实例句柄
+    HWND ctrl_ = nullptr;            // 隐藏的顶层控制窗口
+    host::DesktopLayer layer_;       // 桌面挂载层（HWND 树）
+    host::RenderHost renderer_;      // D3D11/DComp 渲染宿主（演示动画 + visual 树）
+    players::WebPlayer webPlayer_;   // WebView2 播放器（同进程）
+    UINT taskbarCreatedMsg_ = 0;     // RegisterWindowMessage(L"TaskbarCreated") 的返回值
+    bool sessionNotifyRegistered_ = false;  // WTS 会话通知是否注册成功
+    bool graphicsReady_ = false;     // 图形设备当前是否可用
+    bool graphicsRetryLogged_ = false;  // 图形设备重建失败只记一次日志
+    bool attachFailLogged_ = false;  // “Shell 未就绪”类挂载失败只记一次日志
+    bool webPlayerEnabled_ = false;  // 是否启用了 WebView2 视频壁纸（资源存在且 Start 成功）
 };
 
+// 构造时给 DesktopLayer 注入“外部销毁回调”：Explorer 重启等情况下宿主窗口被系统销毁，
+// DesktopLayer 会回调到这里，让我们及时释放 WebView2/DComp 资源。
+// 注意：当前所有窗口消息都在主线程，回调期间不会有其他线程访问这些成员。
 App::App(HINSTANCE instance)
     : instance_(instance),
       layer_(instance, [this](HWND hwnd) { OnHostWindowDestroyed(hwnd); })
@@ -83,10 +147,13 @@ App::~App()
     renderer_.Shutdown();
 }
 
+// 程序主流程（生命周期脚本）
 int App::Run()
 {
     log::Info("LiveWallpaper 启动");
 
+    // ---- 第 1 步：图形设备（D3D11 + DXGI + DComp）----
+    // 失败直接报错退出：此时还没有创建任何桌面窗口，不会弄坏桌面。
     const HRESULT initHr = renderer_.Init();
     if (FAILED(initHr))
     {
@@ -99,6 +166,7 @@ int App::Run()
     graphicsReady_ = true;
     log::Info("图形设备初始化成功");
 
+    // ---- 第 2 步：桌面挂载层（注册宿主窗口类）----
     if (!layer_.Initialize())
     {
         log::Error("桌面挂载层初始化失败");
@@ -109,8 +177,10 @@ int App::Run()
         return 1;
     }
 
+    // ---- 第 3 步：视频壁纸播放器（WebView2 环境异步创建）----
     StartWebPlayer();
 
+    // ---- 第 4 步：隐藏的控制窗口 ----
     if (!RegisterCtrlClass() || !CreateCtrlWindow())
     {
         log::Error("控制窗口初始化失败");
@@ -121,8 +191,11 @@ int App::Run()
         return 1;
     }
 
+    // TaskbarCreated 是 Shell 注册的广播消息，必须在运行时取 ID（不是固定值）
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
+    // ---- 第 5 步：全局热键 ----
+    // 本机可能被其他程序占用（RegisterHotKey 返回 1409），失败只记警告不致命
     if (!RegisterHotKey(ctrl_, kHotkeyQuit, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'))
     {
         log::Warn("注册热键 Ctrl+Alt+Q 失败：GetLastError={}", GetLastError());
@@ -132,6 +205,8 @@ int App::Run()
         log::Warn("注册热键 Ctrl+Alt+R 失败：GetLastError={}", GetLastError());
     }
 
+    // ---- 第 6 步：会话通知（锁屏/解锁事件）----
+    // 需要顶层窗口；失败只是拿不到解锁通知，看门狗仍会兜底
     sessionNotifyRegistered_ =
         WTSRegisterSessionNotification(ctrl_, NOTIFY_FOR_THIS_SESSION) != FALSE;
     if (!sessionNotifyRegistered_)
@@ -139,9 +214,11 @@ int App::Run()
         log::Warn("WTSRegisterSessionNotification 失败：GetLastError={}", GetLastError());
     }
 
-    SetTimer(ctrl_, kTimerRender, kRenderIntervalMs, nullptr);
-    SetTimer(ctrl_, kTimerWatchdog, kWatchdogIntervalMs, nullptr);
+    // ---- 第 7 步：两个定时器 ----
+    SetTimer(ctrl_, kTimerRender, kRenderIntervalMs, nullptr);    // 16ms 渲染
+    SetTimer(ctrl_, kTimerWatchdog, kWatchdogIntervalMs, nullptr); // 500ms 看门狗
 
+    // ---- 第 8 步：首次挂载 + 启动自检 ----
     RebuildDesktop();
     if (DesktopStillValid())
     {
@@ -152,6 +229,9 @@ int App::Run()
         log::Info("启动自检：壁纸尚未挂载（Shell 可能未就绪），看门狗将持续重试");
     }
 
+    // ---- 第 9 步：消息循环 ----
+    // 所有窗口消息、热键、定时器、WebView2 异步回调都在这里被派发；
+    // GetMessage 返回 0 表示收到 WM_QUIT（由控制窗口 WM_DESTROY 的 PostQuitMessage 发出）。
     MSG msg = {};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0)
     {
@@ -159,6 +239,8 @@ int App::Run()
         DispatchMessageW(&msg);
     }
 
+    // ---- 第 10 步：退出清理（顺序很重要）----
+    // 先断 WebView2 → 再释放 DComp/交换链 → 最后销毁宿主窗口，避免悬空引用
     log::Info("开始退出：卸载壁纸并释放图形资源");
     TeardownDesktop();
     webPlayer_.Shutdown();
@@ -169,6 +251,9 @@ int App::Run()
     return 0;
 }
 
+// 检查本地的视频壁纸资源，存在则启动 WebView2 播放器。
+// 资源约定：<exe目录>\assets\wallpapers\demo-video\index.html + video.mp4
+// 缺任何一个都不启动 WebView2，保留 RenderHost 的清屏色演示动画作为兜底。
 void App::StartWebPlayer()
 {
     wchar_t modulePath[MAX_PATH];
@@ -179,6 +264,7 @@ void App::StartWebPlayer()
         return;
     }
 
+    // 资源目录相对 exe 所在目录（CMake 的 copy_assets 会把仓库 assets\ 复制到 build\bin\assets\）
     const std::filesystem::path dir =
         std::filesystem::path(modulePath).parent_path() / L"assets" / L"wallpapers" / L"demo-video";
     std::error_code ec;
@@ -191,6 +277,7 @@ void App::StartWebPlayer()
         return;
     }
 
+    // Start 只发起异步环境创建；真正绑定显示器在 RebuildDesktop 里的 WebPlayer::Attach
     if (webPlayer_.Start(dir.wstring()))
     {
         webPlayerEnabled_ = true;
@@ -224,7 +311,11 @@ bool App::RegisterCtrlClass()
 
 bool App::CreateCtrlWindow()
 {
-    // 控制窗口必须是隐藏的顶层窗口：HWND_MESSAGE 消息窗口收不到 TaskbarCreated 广播
+    // 控制窗口必须是隐藏的**顶层窗口**：
+    //   1) TaskbarCreated 广播只发给顶层窗口，HWND_MESSAGE 消息窗口收不到；
+    //   2) 热键/会话通知也要求普通顶层窗口。
+    // WS_OVERLAPPED 不带 WS_VISIBLE → 窗口不可见；WS_EX_TOOLWINDOW → 不出现在任务栏/Alt-Tab。
+    // 通过 lpParam 把 this 传进去，CtrlProc 在 WM_NCCREATE 里存到 GWLP_USERDATA。
     ctrl_ = CreateWindowExW(
         WS_EX_TOOLWINDOW,
         kCtrlClassName, kCtrlWindowTitle,
@@ -239,6 +330,7 @@ bool App::CreateCtrlWindow()
     return true;
 }
 
+// 控制窗口 WM_DESTROY：注销会话通知、清空指针、投递 WM_QUIT 结束消息循环
 void App::OnCtrlDestroy(HWND hwnd)
 {
     if (sessionNotifyRegistered_)
@@ -250,14 +342,17 @@ void App::OnCtrlDestroy(HWND hwnd)
     {
         ctrl_ = nullptr;
     }
-    PostQuitMessage(0);
+    PostQuitMessage(0);  // 让 Run() 里的 GetMessageW 返回 0
 }
 
 bool App::DesktopStillValid() const
 {
+    // 图形设备 + 桌面挂载两者都有效才算健康；WebView2 状态不参与判定（失败只回退演示动画）
     return graphicsReady_ && layer_.StillValid();
 }
 
+// 卸载当前所有壁纸窗口与绑定资源（重建前的第一步，或退出清理）。
+// 顺序：先关 WebView2（断开 visual），再释放 DComp/交换链，最后销毁宿主窗口。
 void App::TeardownDesktop()
 {
     webPlayer_.DetachAll();
@@ -265,6 +360,8 @@ void App::TeardownDesktop()
     layer_.Teardown();
 }
 
+// 一次完整挂载：卸载旧资源 → 枚举显示器 → 挂宿主窗口 → 建渲染资源 → 挂 WebView2。
+// 任何一步失败都回滚，不留下半挂载状态；返回 false 时由看门狗在下一轮重试。
 bool App::RebuildDesktop()
 {
     TeardownDesktop();
@@ -273,6 +370,7 @@ bool App::RebuildDesktop()
         return false;
     }
 
+    // 1) 枚举所有显示器（物理像素矩形）
     std::vector<RECT> monitors;
     if (!host::EnumerateMonitors(monitors))
     {
@@ -284,16 +382,19 @@ bool App::RebuildDesktop()
         return false;
     }
 
+    // 2) 桌面挂载层：探测 Shell 结构 + 给每个显示器创建并挂载宿主窗口
+    //    失败常见于 Explorer 重启期间 Shell 还没建好 Progman/DefView
     if (!layer_.Setup(monitors))
     {
         if (!attachFailLogged_)
         {
             log::Warn("桌面挂载失败（Shell 可能尚未就绪），看门狗将持续重试");
-            attachFailLogged_ = true;
+            attachFailLogged_ = true;  // 节流：连续失败只记一次
         }
         return false;
     }
 
+    // 3) 渲染宿主：为每个宿主窗口创建组合交换链 + 演示 visual
     if (!renderer_.BindAll(layer_.Windows(), monitors))
     {
         log::Error("渲染资源绑定失败，回滚本次挂载");
@@ -312,7 +413,8 @@ bool App::RebuildDesktop()
                   r.left, r.top);
     }
 
-    // 在演示画面之上挂载 WebView2 视频壁纸（失败时保留演示动画兜底）
+    // 4) 在演示 visual 之上挂 WebView2 视频页面。
+    //    Attach 只是登记 + 发起异步控制器创建；即使这里后面失败，底层演示动画仍然可用。
     if (webPlayerEnabled_)
     {
         for (size_t i = 0; i < monitors.size(); ++i)
@@ -330,6 +432,8 @@ bool App::RebuildDesktop()
     return true;
 }
 
+// 系统事件（Explorer 重启广播、解锁、唤醒等）后的统一恢复入口：
+// 挂载仍有效就只检查 z 序，失效才完整重建。
 void App::RecoverDesktop(std::string_view reason)
 {
     if (!DesktopStillValid())
@@ -342,6 +446,9 @@ void App::RecoverDesktop(std::string_view reason)
     log::Info("{}：壁纸挂载仍然有效", reason);
 }
 
+// DesktopLayer 回调：宿主窗口被外部销毁（典型是 Explorer 重启导致 Progman 整棵子树销毁）。
+// 立即关闭 WebView2 控制器（否则它绑定的 overlay visual 会被释放）并释放该窗口的渲染槽位；
+// 随后看门狗检测到 DesktopStillValid()==false，会调用 RebuildDesktop() 完整重建。
 void App::OnHostWindowDestroyed(HWND hwnd)
 {
     log::Warn("宿主窗口被外部销毁（hwnd=0x{:X}），释放其渲染资源",
@@ -350,6 +457,8 @@ void App::OnHostWindowDestroyed(HWND hwnd)
     renderer_.UnbindWindow(hwnd);
 }
 
+// 16ms 渲染定时器回调：只在 WebView2 页面尚未生效时画底层演示动画。
+// 视频页面加载成功后 WebView2 visual 盖满屏幕，继续 Present 底层交换链纯属浪费。
 void App::OnRenderTimer()
 {
     // 视频页面已成功加载并覆盖显示时，不再 Present 底层演示动画，降低空闲占用
@@ -362,6 +471,7 @@ void App::OnRenderTimer()
 
 void App::LogGraphicsRetryFailure(HRESULT hr)
 {
+    // 图形重建可能每次看门狗都失败（如 GPU 被禁用）；只记第一次，避免日志刷屏
     if (!graphicsRetryLogged_)
     {
         log::Error("图形设备重建失败：hr=0x{:08X}，看门狗将持续重试",
@@ -370,6 +480,8 @@ void App::LogGraphicsRetryFailure(HRESULT hr)
     }
 }
 
+// 设备丢失（驱动更新/GPU 重置/Present 返回 DEVICE_REMOVED）后的重建流程：
+// 拆除桌面挂载 → 重建 D3D11/DComp 设备 → 重新挂载（含 WebView2 重绑）。
 void App::OnGraphicsLost()
 {
     log::Warn("检测到图形设备丢失，释放并重建图形设备");
@@ -380,7 +492,7 @@ void App::OnGraphicsLost()
     const HRESULT hr = renderer_.Init();
     if (FAILED(hr))
     {
-        LogGraphicsRetryFailure(hr);
+        LogGraphicsRetryFailure(hr);  // 失败时 graphicsReady_ 仍为 false，看门狗会继续重试
         return;
     }
     graphicsReady_ = true;
@@ -389,8 +501,11 @@ void App::OnGraphicsLost()
     RebuildDesktop();
 }
 
+// 500ms 看门狗：程序的“自愈”核心。
+// 四件事按顺序判断：图形没就绪重试 → 设备丢失重建 → 挂载失效重建 → 否则检查 z 序。
 void App::OnWatchdogTimer()
 {
+    // 1) 图形设备尚未就绪（例如上次 OnGraphicsLost 重建失败）：每次看门狗重试 Init
     if (!graphicsReady_)
     {
         const HRESULT hr = renderer_.Init();
@@ -406,22 +521,26 @@ void App::OnWatchdogTimer()
         return;
     }
 
+    // 2) Present 检测到设备丢失/重置
     if (renderer_.DeviceLost())
     {
         OnGraphicsLost();
         return;
     }
 
+    // 3) 挂载失效（Explorer 重启、Shell 换结构、宿主窗口丢失等）→ 完整重建
     if (!DesktopStillValid())
     {
         RebuildDesktop();
         return;
     }
 
-    // 没失效也检查一下 z 序（换壁纸 / 幻灯片 / 虚拟桌面切换后 Shell 可能重建 WorkerW）
+    // 4) 挂载仍有效，但 Shell 可能重建了 WorkerW 或打乱 z 序 → 只在顺序不对时才动窗口
     layer_.EnsureZOrder();
 }
 
+// 控制窗口的消息处理中心。
+// 所有入口都在 UI 线程：WM_NCCREATE 先存 this 指针，之后通过 GWLP_USERDATA 取回 App*。
 LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     if (msg == WM_NCCREATE)
@@ -437,7 +556,8 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return DefWindowProcW(hwnd, msg, wParam, lParam);
     }
 
-    // Explorer 重启后会广播 TaskbarCreated：Shell 的窗口全部换新，检查并重建壁纸
+    // Explorer 重启后会广播 TaskbarCreated（消息 ID 由 RegisterWindowMessage 动态分配，
+    // 所以必须在 switch 之前用保存的 taskbarCreatedMsg_ 比较）。
     if (app->taskbarCreatedMsg_ != 0 && msg == app->taskbarCreatedMsg_)
     {
         log::Info("收到 TaskbarCreated（资源管理器重启）");
@@ -451,40 +571,43 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (wParam == kHotkeyQuit)
         {
             log::Info("收到退出热键 Ctrl+Alt+Q");
-            DestroyWindow(hwnd);
+            DestroyWindow(hwnd);  // → WM_DESTROY → PostQuitMessage → 消息循环退出
         }
         else if (wParam == kHotkeyReattach)
         {
             log::Info("收到重挂热键 Ctrl+Alt+R");
-            app->RebuildDesktop();
+            app->RebuildDesktop();  // 手动测试重建/恢复逻辑
         }
         return 0;
 
     case WM_TIMER:
         if (wParam == kTimerRender)
         {
-            app->OnRenderTimer();
+            app->OnRenderTimer();    // 16ms：演示动画
         }
         else if (wParam == kTimerWatchdog)
         {
-            app->OnWatchdogTimer();
+            app->OnWatchdogTimer();  // 500ms：巡检/自愈
         }
         return 0;
 
     case WM_DISPLAYCHANGE:
+        // 分辨率/显示器拓扑变化：显示器矩形可能变了，直接按新布局重建
         log::Info("显示设置变化：{}x{}，重建壁纸", LOWORD(lParam), HIWORD(lParam));
         app->RebuildDesktop();
         return 0;
 
     case WM_POWERBROADCAST:
+        // 睡眠/休眠恢复：设备、Shell 结构都可能变化，走统一恢复入口检查
         if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
         {
             log::Info("系统从睡眠/休眠恢复");
             app->RecoverDesktop("系统唤醒");
         }
-        return TRUE;
+        return TRUE;  // 文档要求处理了电源广播返回 TRUE
 
     case WM_WTSSESSION_CHANGE:
+        // 会话锁定/解锁/控制台连接（来自 WTSRegisterSessionNotification）
         if (wParam == WTS_SESSION_LOCK)
         {
             log::Info("会话已锁定");
@@ -502,11 +625,11 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         return 0;
 
     case WM_CLOSE:
-        DestroyWindow(hwnd);
+        DestroyWindow(hwnd);  // 外部关闭控制窗口时也走正常退出流程
         return 0;
 
     case WM_DESTROY:
-        app->OnCtrlDestroy(hwnd);
+        app->OnCtrlDestroy(hwnd);  // 注销会话通知 + PostQuitMessage
         return 0;
     }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
