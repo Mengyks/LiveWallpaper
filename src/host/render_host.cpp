@@ -83,6 +83,7 @@ void RenderHost::Shutdown()
 
 void RenderHost::ReleaseSlot(Slot& slot)
 {
+    slot.overlayVisual.Reset();
     slot.visual.Reset();
     slot.target.Reset();
     slot.rtv.Reset();
@@ -111,6 +112,50 @@ void RenderHost::UnbindWindow(HWND hwnd)
             return;
         }
     }
+}
+
+IDCompositionVisual* RenderHost::CreateOverlayVisual(size_t index)
+{
+    if (index >= slots_.size() || !dcomp_)
+    {
+        return nullptr;
+    }
+
+    Slot& slot = slots_[index];
+    if (!slot.visual)
+    {
+        return nullptr;
+    }
+    if (slot.overlayVisual)
+    {
+        return slot.overlayVisual.Get();
+    }
+
+    Microsoft::WRL::ComPtr<IDCompositionVisual> overlay;
+    HRESULT hr = dcomp_->CreateVisual(&overlay);
+    if (FAILED(hr))
+    {
+        log::Error("创建叠加 visual 失败：hr=0x{:08X}", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+
+    // 作为内容 visual 的子节点，绘制在演示画面之上
+    hr = slot.visual->AddVisual(overlay.Get(), TRUE, nullptr);
+    if (FAILED(hr))
+    {
+        log::Error("添加叠加 visual 失败：hr=0x{:08X}", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+
+    hr = dcomp_->Commit();
+    if (FAILED(hr))
+    {
+        log::Error("提交叠加 visual 失败：hr=0x{:08X}", static_cast<unsigned>(hr));
+        return nullptr;
+    }
+
+    slot.overlayVisual = overlay;
+    return slot.overlayVisual.Get();
 }
 
 bool RenderHost::CreateSlot(Slot& slot, HWND hwnd, UINT width, UINT height)

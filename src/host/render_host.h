@@ -30,8 +30,12 @@ public:
     // 某个宿主窗口被销毁时释放对应槽位资源
     void UnbindWindow(HWND hwnd);
 
-    // 渲染一帧（当前为演示动画：清屏色随时间流动；Phase 1 将替换为真实壁纸内容）
+    // 渲染一帧（当前为演示动画：清屏色随时间流动；WebView2 内容加载后由 App 跳过调用）
     void RenderFrame();
+
+    // 在指定显示器的内容 visual 之上创建一个空的叠加 visual（供 WebView2 visual hosting 使用）
+    IDCompositionVisual* CreateOverlayVisual(size_t index);
+    IDCompositionDevice* DCompDevice() const { return dcomp_.Get(); }
 
     bool DeviceLost() const { return deviceLost_; }
     bool IsInitialized() const { return device_ != nullptr; }
@@ -46,6 +50,7 @@ private:
         Microsoft::WRL::ComPtr<ID3D11RenderTargetView> rtv;
         Microsoft::WRL::ComPtr<IDCompositionTarget> target;
         Microsoft::WRL::ComPtr<IDCompositionVisual> visual;
+        Microsoft::WRL::ComPtr<IDCompositionVisual> overlayVisual;
     };
 
     bool CreateSlot(Slot& slot, HWND hwnd, UINT width, UINT height);

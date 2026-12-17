@@ -3,9 +3,11 @@
 #include "common/log.h"
 #include "host/desktop_layer.h"
 #include "host/render_host.h"
+#include "players/web/web_player.h"
 
 #include <wtsapi32.h>
 
+#include <filesystem>
 #include <string_view>
 #include <vector>
 
@@ -40,6 +42,7 @@ private:
     bool RegisterCtrlClass();
     bool CreateCtrlWindow();
     void OnCtrlDestroy(HWND hwnd);
+    void StartWebPlayer();
 
     bool RebuildDesktop();
     void TeardownDesktop();
@@ -56,11 +59,13 @@ private:
     HWND ctrl_ = nullptr;
     host::DesktopLayer layer_;
     host::RenderHost renderer_;
+    players::WebPlayer webPlayer_;
     UINT taskbarCreatedMsg_ = 0;
     bool sessionNotifyRegistered_ = false;
     bool graphicsReady_ = false;
     bool graphicsRetryLogged_ = false;
     bool attachFailLogged_ = false;
+    bool webPlayerEnabled_ = false;
 };
 
 App::App(HINSTANCE instance)
@@ -73,6 +78,7 @@ App::~App()
 {
     // 兜底清理；正常退出路径在 Run() 末尾已经清理过，这里重复调用是幂等的
     TeardownDesktop();
+    webPlayer_.Shutdown();
     layer_.Shutdown();
     renderer_.Shutdown();
 }
@@ -102,6 +108,8 @@ int App::Run()
         graphicsReady_ = false;
         return 1;
     }
+
+    StartWebPlayer();
 
     if (!RegisterCtrlClass() || !CreateCtrlWindow())
     {
@@ -153,11 +161,45 @@ int App::Run()
 
     log::Info("开始退出：卸载壁纸并释放图形资源");
     TeardownDesktop();
+    webPlayer_.Shutdown();
     layer_.Shutdown();
     renderer_.Shutdown();
     graphicsReady_ = false;
     log::Info("应用退出");
     return 0;
+}
+
+void App::StartWebPlayer()
+{
+    wchar_t modulePath[MAX_PATH];
+    const DWORD n = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH)
+    {
+        log::Warn("获取程序路径失败，跳过 WebView2 视频壁纸");
+        return;
+    }
+
+    const std::filesystem::path dir =
+        std::filesystem::path(modulePath).parent_path() / L"assets" / L"wallpapers" / L"demo-video";
+    std::error_code ec;
+    const bool hasHtml = std::filesystem::exists(dir / L"index.html", ec);
+    ec.clear();
+    const bool hasVideo = std::filesystem::exists(dir / L"video.mp4", ec);
+    if (!hasHtml || !hasVideo)
+    {
+        log::Warn("未找到视频壁纸资源（assets/wallpapers/demo-video/index.html 或 video.mp4），使用演示动画兜底");
+        return;
+    }
+
+    if (webPlayer_.Start(dir.wstring()))
+    {
+        webPlayerEnabled_ = true;
+        log::Info("WebView2 视频播放器启动中（同进程 composition hosting）");
+    }
+    else
+    {
+        log::Warn("WebView2 视频播放器启动失败，使用演示动画兜底");
+    }
 }
 
 bool App::RegisterCtrlClass()
@@ -218,6 +260,7 @@ bool App::DesktopStillValid() const
 
 void App::TeardownDesktop()
 {
+    webPlayer_.DetachAll();
     renderer_.UnbindAll();
     layer_.Teardown();
 }
@@ -268,6 +311,22 @@ bool App::RebuildDesktop()
         log::Info("  显示器 {}：{}x{} @ ({},{})", i, r.right - r.left, r.bottom - r.top,
                   r.left, r.top);
     }
+
+    // 在演示画面之上挂载 WebView2 视频壁纸（失败时保留演示动画兜底）
+    if (webPlayerEnabled_)
+    {
+        for (size_t i = 0; i < monitors.size(); ++i)
+        {
+            IDCompositionVisual* overlay = renderer_.CreateOverlayVisual(i);
+            if (!overlay)
+            {
+                log::Warn("创建 WebView2 叠加 visual 失败：显示器 {}，保持演示动画", i);
+                continue;
+            }
+            webPlayer_.Attach(i, layer_.Windows()[i], monitors[i], overlay,
+                              renderer_.DCompDevice());
+        }
+    }
     return true;
 }
 
@@ -287,11 +346,17 @@ void App::OnHostWindowDestroyed(HWND hwnd)
 {
     log::Warn("宿主窗口被外部销毁（hwnd=0x{:X}），释放其渲染资源",
               reinterpret_cast<uintptr_t>(hwnd));
+    webPlayer_.DetachAll();
     renderer_.UnbindWindow(hwnd);
 }
 
 void App::OnRenderTimer()
 {
+    // 视频页面已成功加载并覆盖显示时，不再 Present 底层演示动画，降低空闲占用
+    if (webPlayer_.HasActiveContent())
+    {
+        return;
+    }
     renderer_.RenderFrame();
 }
 

@@ -23,6 +23,12 @@ if exist "%VS_CMAKE_DIR%\Ninja\ninja.exe" set "PATH=%VS_CMAKE_DIR%\Ninja;%PATH%"
 where cmake >nul 2>nul || (echo [build] 找不到 cmake & exit /b 1)
 where ninja >nul 2>nul || (echo [build] 找不到 ninja & exit /b 1)
 
+if not exist "third_party\webview2\build\native\include\WebView2.h" (
+  echo [build] 未找到 WebView2 SDK，正在下载...
+  powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\fetch_webview2.ps1"
+  if errorlevel 1 exit /b 1
+)
+
 if not exist build mkdir build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 exit /b 1

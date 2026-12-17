@@ -21,6 +21,13 @@ obj/
 # 本机相关配置（含本机绝对路径）
 .vscode/c_cpp_properties.json
 
+# 第三方依赖（由 scripts/fetch_webview2.ps1 下载）
+third_party/
+
+# 本地壁纸视频素材（不入库）
+assets/wallpapers/**/*.mp4
+assets/wallpapers/**/*.webm
+
 # 系统与编辑器临时文件
 Thumbs.db
 Desktop.ini
