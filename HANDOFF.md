@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A、Phase 1 MVP 与 Step 1（壁纸包 + Player 抽象 + mpv 视频播放器）已完成** —— `wallpaper.json` 壁纸包 + `Player`/`PlayerRegistry` 统一播放器接口；`type: web` 走同进程 WebView2 composition hosting，`type: video` 走 mpv 子进程（`--wid` 嵌入宿主窗口、D3D11 硬解、JSON IPC 暂停/恢复）；演示动画兜底。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 2 鼠标输入转发
+> 当前阶段：**阶段 A、Phase 1 MVP、Step 1 与 Step 2（InputRouter 鼠标交互转发）已完成** —— `wallpaper.json` 壁纸包 + `Player`/`PlayerRegistry`；`type: web` 走同进程 WebView2 composition hosting，`type: video` 走 mpv 子进程（`--wid` 嵌入、D3D11 硬解、JSON IPC）；`InputRouter` 用 RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 过滤（播放器可交互、未暂停、桌面区域、桌面图标跨进程命中测试）→ 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`，移动 16ms 限速；演示动画兜底。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 3（AudioBus/SystemBus/协议 v2/自动暂停）
 
 ---
 
@@ -61,6 +61,7 @@ LiveWallpaper\                   ← 仓库根目录
 │   ├─ core\wallpaper_package.{h,cpp} ← 壁纸包（wallpaper.json）解析/校验/旧 --wallpaper 兼容
 │   ├─ host\desktop_layer.{h,cpp} ← 桌面挂载层：结构探测、宿主窗口、z 序看门狗
 │   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：设备、交换链、visual、叠加层、演示内容显隐
+│   ├─ host\input_router.{h,cpp}  ← 鼠标输入路由：RawInput 捕获、桌面/图标/暂停过滤、坐标换算、16ms 限速
 │   ├─ players\player.h           ← Player 抽象接口（Start/Attach/DetachAll/SetPaused/HasActiveContent）
 │   ├─ players\player_registry.{h,cpp} ← 按包 type 创建播放器（web / video）
 │   ├─ players\web\web_player.{h,cpp} ← WebView2 composition hosting 播放器（type: web）
@@ -280,6 +281,45 @@ LiveWallpaper\                   ← 仓库根目录
 | 多屏 | ⏸ 暂缓 | 本机单屏；VideoPlayer 按 displayIndex 每屏一个 mpv，未实测 |
 | 性能基线（同一 1080p H.264 10s 视频，3s 采样） | 📊 记录 | WebView2 `<video>`：总 working set 721MB（主进程 179MB + WebView2 子进程）、CPU 16.4% 单核（1.02% 全 16 核）、GPU 30.0%（3D 23.6% + VideoDecode 6.4%）；mpv：总 working set 404MB（主进程 127MB + mpv 277MB）、CPU 7.3% 单核（0.46% 全 16 核）、GPU 16.0%（Copy 8.9% + VideoDecode 3.9% + 3D 3.2%）。结论：**`type: video` 默认走 mpv**（内存约 -44%、CPU 约 -55%、GPU 约 -47%，硬解均生效）；`type: web` 保留 WebView2（HTML/JS/交互生态），默认 demo-video 仍为 `type: web` 以兼容 JS 协议 v1 演示 |
 
+### 4.13 Step 2：InputRouter 鼠标交互转发（2026-12-17 完成）
+
+- **实现**：
+  - 新增 `src/host/input_router.{h,cpp}`（`host::InputRouter`）：
+    - **捕获**：控制窗口（隐藏顶层窗口）注册 RawInput 鼠标（`RIDEV_INPUTSINK`），`WM_INPUT` → `GetRawInputData` → `RAWMOUSE`；被动监听全局鼠标，不拦截也不消耗系统输入；`WM_INPUT` 处理后交 `DefWindowProc` 清理。
+    - **过滤**：`CheckBasicForwardable` = 播放器存在且 `Player::AcceptsInput()`（WebPlayer=true；VideoPlayer 保持默认 false）+ 未暂停（`Player::IsPaused()`，由 `Ctrl+Alt+P` 切换）+ 光标在显示器矩形内 + `WindowFromPoint` 顶层根窗口为 `Progman`/`WorkerW`（普通应用窗口、任务栏、右键菜单等不转发）；桌面图标用桌面 `SysListView32` 的跨进程 `LVM_HITTEST` 判断（`OpenProcess` + `VirtualAllocEx` + `WriteProcessMemory` + `SendMessageTimeoutW(SMTO_ABORTIFHUNG|SMTO_BLOCK)` + `ReadProcessMemory`），默认图标区域不转发，环境变量 `LWP_INPUT_OVER_ICONS=1` 可临时打开“图标上同时转发”。命中测试失败策略：无法打开 explorer 进程 → 视为未命中并告警一次（不阻塞交互）；调用超时 → 保守按图标处理（不转发）并告警一次。
+    - **坐标换算**：显示器矩形 `PtInRect` 匹配（虚拟屏物理坐标，支持副屏负坐标；当前为每显示器一个宿主窗口/播放器条目的 per-monitor 布局），屏幕坐标减去显示器 left/top → 显示器局部物理像素；`InputEvent.displayIndex` 指定目标播放器条目。
+    - **限速与顺序**：纯移动只置 `pendingMove_`，由 App 16ms 渲染定时器调用 `Tick()` 在下一拍重新 `GetCursorPos` 后发送（≈60Hz 限速，同时规避下文竞态）；按下/抬起/滚轮立即处理不节流、不丢失，发送前强制冲刷当前位置；同一 RAWMOUSE 包内按 左/右/中 down/up → wheel 顺序转发。
+    - **状态日志**：默认仅在“开始向显示器 X 转发鼠标 / 停止转发（原因：…）/ 光标变化”等状态切换各记一条；`LWP_INPUT_LOG=1` 时才逐事件记录（调试）。
+    - **生命周期**：`App` 控制窗口创建后 `Start(ctrl_)`、退出 `Stop()`；`StartPlayer` 成功后 `SetPlayer`；`RebuildDesktop` 成功后 `SetMonitors(monitors)`；`TeardownDesktop` / `OnHostWindowDestroyed` 调 `Reset()`（清空 inside/pending/图标命中测试缓存，不向即将卸载的页面发 LEAVE）；`OnRenderTimer` 每 16ms `Tick()`；暂停热键后立即 `Tick()` 使 LEAVE 及时下发。
+  - `src/players/player.h`：`InputEvent` 增加 `displayIndex`、`mouseButtons`、`modifiers`（`input_flags::kMouseButtonLeft/Right/Middle`、`kModifierShift/Ctrl/Alt`）；`Player` 新增 `AcceptsInput()`（默认 false，WebPlayer override 为 true）。
+  - `src/players/web/web_player.{h,cpp}`：实现 `OnInput`：MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE → `ICoreWebView2CompositionController::SendMouseInput`；`virtualKeys` 由鼠标键位与 Shift/Ctrl 构造（WebView2 的 `COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS` 没有 Alt 位）；`mouseData` 按有符号 32 位传滚轮增量；坐标传显示器局部物理像素（WebView2 按页面 DPR 自动转 CSS 像素，实测 200% 缩放时 clientX = 物理/2）；`LEAVE` 失败不告警（拆控制器瞬间为预期），其他事件失败每条目只记一次；订阅 `CursorChanged` 并尽力 `SetCursor(get_Cursor())`（每条目记一次日志），`CloseEntry` 时移除订阅。
+  - `src/core/app.cpp`：`WM_INPUT` 分发到 InputRouter、成员与生命周期接入、暂停热键触发 `Tick`；`CMakeLists.txt` 加入 `src/host/input_router.cpp`。
+- **踩坑记录（Step 2）**：
+  1. **`WM_INPUT` 到达瞬间 `GetCursorPos` 可能是旧坐标**：合成绝对移动（`mouse_event(MOVE|ABSOLUTE)`）首包实测拿到移动前的位置，页面会收到滞后一拍的 `pointermove`。解决：纯移动不在 `WM_INPUT` 里立即发送，只置 pending，由 `Tick()` 下一拍重新 `GetCursorPos`；按键/滚轮仍立即发送（真实点击时鼠标已停稳）。
+  2. **跨进程 `LVM_HITTEST` 的结构体指针必须在 explorer 进程里**：直接把本进程的 `LVHITTESTINFO*` 传给 explorer 会访问非法内存（探针阶段曾导致消息失败/explorer 重启）；必须 `VirtualAllocEx` + `WriteProcessMemory` + `SendMessageTimeoutW` + `ReadProcessMemory`。本 SDK 的 `LVHITTESTINFO` 尾部有扩展字段（不是 16 字节），但 `iItem` 偏移固定为 12（代码用 `static_assert` 校验）。
+  3. **桌面图标可能与壁纸页面控件重叠**：本机桌面右侧图标正好压在 `black-hole.html` 控制面板滑块行上；默认策略下这些位置不转发（图标优先），操作被遮挡控件需临时 `LWP_INPUT_OVER_ICONS=1`（此时桌面图标也会同时收到真实鼠标事件，属于该策略的预期语义）。
+  4. **RawInput 给的是相对位移 + 按键标志**：屏幕坐标统一用 `GetCursorPos`，不自行累加 `lLastX/lLastY`（避免指针加速/DPI 误差）；桌面命中用 `WindowFromPoint` 而不是渲染目标。
+
+### 4.14 Step 2 验证记录（2026-12-17，本机 26H2，单屏 2560×1600@200%）
+
+| 验收项 | 结果 | 证据 |
+|---|---|---|
+| 输入链路（`test_resource/input-probe.html` 经 `chrome.webview.postMessage` 回传，日志 `input-debug`） | ✅ 通过 | 移动 (1280,800) → 页面 CSS (640,400)（200% DPR）；点击 (1100,650) → down/up/click button=0；滚轮 +120 → wheel deltaY=-100；拖拽 (800,700)→(1000,750) → down + 10 次 move(buttons=1) + up + click；InputRouter 逐事件日志（`LWP_INPUT_LOG=1`）与页面回传坐标/按键一致 |
+| `black-hole.html` 光斑跟随 `pointermove` | ✅ 通过 | 光标分别位于 (900,300) 与 (1700,1100) 时截图采样：光标所在位置比另一张截图亮约 20.2 / 20.6（页面 `spotlight` 径向渐变跟随）；默认日志仅 2 条（开始转发 + CursorChanged） |
+| `black-hole.html` 控制面板按钮/滑块 | ✅ 通过 | 点击“引力透镜”开关（2000,1238，空白桌面区）→ 面板 ON→OFF、透镜渲染切换（截图裁剪确认）；`LWP_INPUT_OVER_ICONS=1` 下拖拽“时间倍率”滑块 (2145,1168)→(2280,1168) → 输出 ×1.00→×2.85，日志 `down` → 10×`move(buttons=0x1)` → `up` |
+| 普通应用窗口不误触发 | ✅ 通过 | 置顶测试窗口覆盖光标，以及真实 Edge 窗口位于光标下时：日志 `停止向显示器 0 转发鼠标（原因：光标不在桌面区域）`，窗口上的 click 未产生 `input-debug`；窗口/session 恢复后重新移动即恢复转发 |
+| 桌面图标冲突策略（默认不转发） | ✅ 通过 | 光标移到图标 (100,220)：日志 `停止向显示器 0 转发鼠标（原因：桌面图标区域）`；点击后壁纸页面无 down/click；截图确认“回收站”已被 Shell 正常选中并显示提示；移回空白桌面恢复转发 |
+| 可配置开关 `LWP_INPUT_OVER_ICONS=1` | ✅ 通过 | 启动日志 `InputRouter：RawInput 鼠标已注册（…图标上转发=true…）`；图标区域上的滑块拖拽被转发（同上） |
+| 暂停门控（`Ctrl+Alt+P`） | ✅ 通过 | 暂停热键 → 立即日志 `停止向显示器 0 转发鼠标（原因：壁纸已暂停）`（`Tick` 补发 LEAVE）；暂停期间移动/点击无转发、无页面事件；恢复后下次移动日志 `开始向显示器 0 转发鼠标输入` 且页面恢复收到事件 |
+| 重挂（`Ctrl+Alt+R`）后输入恢复 | ✅ 通过 | 重挂后页面重新加载完成；移动光标 → `开始向显示器 0 转发鼠标输入` + CursorChanged + 页面收到坐标正确的 move |
+| Explorer 重启后输入恢复 | ✅ 通过 | `taskkill /F explorer.exe` + 手动启动 explorer：控制器销毁瞬间 LEAVE 失败不再告警；新挂载/页面加载后切回桌面移动光标 → 转发恢复、页面收到 move |
+| 日志不刷屏 | ✅ 通过 | 默认（verbose off）运行 `black-hole.html` 多次移动/点击只产生 2 条 InputRouter 日志；逐事件日志仅在 `LWP_INPUT_LOG=1` 时输出 |
+| 光标变化 `CursorChanged` | ⚠️ 部分通过 | 日志确认收到 `WebView2 光标变化：display=0` 且已调用 `SetCursor`；测试期间会话锁屏/桌面切换干扰，未单独肉眼确认光标形状随页面变化（见已知问题） |
+| mpv 视频壁纸不接收输入 | ✅ 代码路径确认 | `VideoPlayer` 未 override `AcceptsInput()`（默认 false），InputRouter 基本过滤直接返回，不做命中测试/转发（未在视频包上重复做输入注入） |
+| 会话锁定/安全桌面 | ✅ 行为符合预期 | 会话切到锁屏时 `GetCursorPos` 失败、`GetForegroundWindow` 为 0：Tick 记录 `停止向显示器 0 转发鼠标（原因：光标状态无效）` 并停止转发；解锁恢复后继续 |
+| 多屏坐标换算 | ⏸ 待实测 | 代码按显示器矩形 `PtInRect` + 局部坐标换算并注释（支持负坐标），本机单屏无法实测 |
+| 连续输入 CPU 占用 | 📊 未单独采样 | 设计：移动最多约 60Hz（16ms Tick 冲刷）、图标命中测试随冲刷限频、默认不逐事件写日志；实测多次移动/拖拽无卡顿、日志无刷屏（未记录 CPU% 数值） |
+
 ---
 
 ## 5. 已知问题 / 待验证清单
@@ -287,14 +327,13 @@ LiveWallpaper\                   ← 仓库根目录
 - 多显示器（副屏负坐标、不同 DPI、外接屏热插拔）未实测（本机硬件受限，暂缓）。
 - 换系统壁纸已实测通过看门狗修复；以下系统场景尚未人工实测：虚拟桌面切换、关闭“显示桌面图标”（Lively 曾遇到挂载失败）、分辨率/缩放变化、真实锁屏/解锁、真实睡眠/唤醒（仅通过消息注入验证了处理逻辑）。
 - 本机测试时 `Ctrl+Alt+Q` 的 `RegisterHotKey` 返回 1409（被其他进程占用）；`Ctrl+Alt+R/P` 注册成功。热键逻辑同时通过 `WM_HOTKEY` 注入验证；后续把热键做成可配置或排查占用程序。
-- 交互壁纸的鼠标输入未做：壁纸在 DefView 之下默认收不到点击；鼠标视差可用光标位置轮询，点击类交互需要额外机制（低级钩子/透明命中层），放到二期。
 - 双显卡（核显 + 独显）适配器选择与功耗未处理，目前用默认适配器。
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
 - WebView2 内存占用偏高：Step 1 同条件基线 721MB（主进程 179MB + WebView2 子进程）、GPU 30.0%；mpv 同条件 404MB、GPU 16.0%。因此 `type: video` 已默认走 mpv；`type: web` 后续可按需优化（暂停/隐藏 WebView2、限帧/降分辨率）。
 - JS 事件协议 v1 已实现 Web 壁纸基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JS 协议解析仍为简化字符串提取（壁纸包与 mpv IPC 已使用 `common/json`）。
-- **鼠标输入尚未转发（Step 2）**：宿主窗口位于 `SHELLDLL_DefView` 之下，鼠标消息被桌面 Shell 接收；WebView2 composition controller 也不会自动收到输入。页面中的 `pointermove`/`click`/按钮点击暂不响应（Canvas/CSS 自动动画不受影响）。后续需用 `ICoreWebView2CompositionController::SendMouseInput` + RawInput（`RIDEV_INPUTSINK`）/低级鼠标钩子转发，并处理与桌面图标点击的冲突；`Player::OnInput` 已预留。
-- 壁纸入口现支持壁纸包（`wallpaper.json`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；尚无设置界面与配置持久化。`permissions` 目前只解析/校验（默认全部拒绝），尚未实际授权任何能力（Step 2/4）；`properties` 只校验类型（Step 3）；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
+- **鼠标交互（Step 2）限制**：坐标换算当前为 per-monitor 布局（每显示器一个宿主窗口/播放器条目），跨屏 span/duplicate 未实现，多屏本机未实测；桌面图标命中测试在无法访问 explorer 进程时退化为“不跳过图标”（告警一次）、`SendMessageTimeout` 超时时保守按图标处理（不转发）；`LWP_INPUT_OVER_ICONS=1` 为临时环境变量开关（设置界面待 Step 5），开启后图标区域会同时转发给壁纸与桌面图标；`pointer` 权限暂未按 manifest 门控（Step 4 权限模型）；`CursorChanged` 的 `SetCursor` 为尽力而为（桌面 Shell 拥有命中窗口），已确认收到事件但光标形状跟随未单独人工确认；mpv 视频壁纸不接收鼠标输入；连续移动下 CPU 未单独采样（16ms 限速 + 默认不逐事件写日志，日志无刷屏）。
+- 壁纸入口现支持壁纸包（`wallpaper.json`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；尚无设置界面与配置持久化。`permissions` 目前只解析/校验（默认全部拒绝），尚未实际授权任何能力（Step 4 统一权限模型；Step 2 鼠标转发暂未按 `pointer` 权限门控）；`properties` 只校验类型（Step 3）；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
 - WebView2 `ProcessFailed` 与 mpv 异常退出/播放错误目前都只回退演示动画，不会自动重建控制器或重启 mpv；windowed hosting 未测试；多屏（每屏一个 WebView2 控制器 / 一个 mpv 进程）/经典路径未实测。
 - mpv 相关：只支持 `arguments` 的 `loop`/`muted`/`hwdec`/`mpvArgs`；除 H.264 外的编码（HEVC/AV1 等）与硬件解码组合未实测；`shinchiro` 构建通常为 GPL 许可，闭源分发前需评估或自建 LGPL 构建；`fetch_mpv.ps1` 需联网访问 GitHub（解压依赖 Windows 11 自带 `tar.exe` 或 7z）。
 - 本机用 `taskkill /F /IM explorer.exe` 时 Explorer 未自动拉起（手动启动后壁纸正常重建）；`Ctrl+Alt+Q` 仍被外部程序占用（`RegisterHotKey` 返回 1409），`Ctrl+Alt+R/P` 注册成功，热键逻辑同时用 `WM_HOTKEY` 注入验证。
@@ -317,9 +356,9 @@ LiveWallpaper\                   ← 仓库根目录
 
 目标：本地视频文件循环播放为桌面壁纸，低占用、能暂停、重启可恢复。
 
-> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 2 InputRouter 鼠标 → Step 3 AudioBus/SystemBus/协议 v2 → Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
+> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**Step 2 已完成（见 4.13~4.14）**：`InputRouter` 用 RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 过滤（可交互/未暂停/桌面区域/桌面图标默认跳过）→ 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`，移动 16ms 限速；`black-hole.html` 光斑/按钮/滑块、普通窗口屏蔽、图标策略、暂停门控、重挂与 Explorer 恢复均实测通过。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 3 AudioBus/SystemBus/协议 v2 → Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
 >
-> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；自动暂停策略（全屏/电池/锁屏）与配置/规则 ⏳ 待 Step 3；多屏 ⏸ 本机硬件受限。
+> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；交互壁纸鼠标响应 ✅（Step 2，Web 壁纸）；自动暂停策略（全屏/电池/锁屏）与配置/规则 ⏳ 待 Step 3；键盘/麦克风 ⏳ 待 Step 4；多屏 ⏸ 本机硬件受限。
 
 - **视频播放选型**（`type: web` 走 WebView2 + `<video>`；`type: video` 默认走 mpv 子进程；以下为演进方向）：
   1. **libmpv 子进程 + 自有窗口**（低占用/广编码优化后端）：独立进程，mpv 通过 `--wid=<hwnd>` 直接渲染到宿主窗口；IPC 用命名管道或 stdin/stdout JSON；关注参数 `hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`。注意 mpv 官方构建是 GPL，闭源分发需评估或自建 LGPL 构建。
@@ -404,12 +443,13 @@ LiveWallpaper\                   ← 仓库根目录
 - JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键（VideoPlayer 经 IPC 同步 `paused_`）；后续扩展事件仍走同一通道。宿主侧壁纸包与 mpv IPC 使用自研 `common\json` 解析器。
 - WebView2 SDK（1.0.4402.50）、mpv（`third_party\mpv`，当前 v0.42.0-269-gafd386480）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1`、`scripts\fetch_mpv.ps1` 与用户自行放置；mpv 运行时查找支持 `LWP_MPV` 覆盖。
 - 自定义壁纸入口：`--wallpaper <目录/wallpaper.json/单个HTML/单个视频>` 或 `LWP_WALLPAPER`（命令行优先），经 `WallpaperPackage` 校验后交给 `PlayerRegistry`；后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
+- **鼠标输入（Step 2 决定）**：`host/input_router` 在隐藏控制窗口注册 RawInput（`RIDEV_INPUTSINK`，被动不拦截）；过滤 = 播放器可交互（`AcceptsInput`）+ 未暂停 + 显示器内 + `WindowFromPoint` 根窗口为 `Progman`/`WorkerW` + 非桌面图标（跨进程 `LVM_HITTEST`，默认跳过；`LWP_INPUT_OVER_ICONS=1` 为临时开关）；屏幕物理坐标 → 显示器局部物理像素；纯移动 16ms 限速并由 `Tick()` 下一拍重取 `GetCursorPos`（规避 WM_INPUT 瞬间位置滞后），按下/抬起/滚轮不节流不丢；`InputEvent` 增加 `displayIndex/mouseButtons/modifiers`；`WebPlayer::OnInput` 映射 WebView2 `SendMouseInput`（MOVE/LEFT/RIGHT/MIDDLE DOWN/UP/WHEEL/LEAVE，`virtualKeys` 含鼠标键与 Shift/Ctrl，无 Alt 位）；`CursorChanged` 尽力 `SetCursor`；调试 `LWP_INPUT_LOG=1`；`pointer` 权限门控留到 Step 4。
 
 ---
 
 ## 9. 接手 checklist（下次会话/下一个接手人先做这些）
 
-1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\core\wallpaper_package.{h,cpp}`（壁纸包校验）、`src\players\player.h`（Player 接口）、`src\players\web\web_player.cpp`（WebView2 composition hosting）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、播放器编排与兜底）；
+1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\host\input_router.cpp`（RawInput 捕获/过滤/图标命中测试/坐标换算）、`src\core\wallpaper_package.{h,cpp}`（壁纸包校验）、`src\players\player.h`（Player 接口）、`src\players\web\web_player.cpp`（WebView2 composition hosting + `OnInput`/SendMouseInput/CursorChanged）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、播放器与输入路由编排）；
 2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\...` 测试 web/video 包；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
-3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 2 InputRouter（鼠标交互转发：RawInput + `SendMouseInput` + 桌面图标冲突策略）**；随后 Step 3 AudioBus/SystemBus/PropertyStore/协议 v2 与自动暂停、Step 4 键盘/麦克风权限、Step 5 多进程与 UI；补测多屏与系统事件；
-4. 阶段 A、Phase 1 MVP 与 **Step 1** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。
+3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 3（AudioBus/SystemBus/PropertyStore/协议 v2 与自动暂停规则）**；随后 Step 4 键盘/麦克风权限、Step 5 多进程与 UI；补测多屏与系统事件；
+4. 阶段 A、Phase 1 MVP、**Step 1 与 Step 2** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。

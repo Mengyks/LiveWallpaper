@@ -59,6 +59,14 @@
 //    宿主调用 SetPaused()（当前由 Ctrl+Alt+P 热键触发）时向所有 ready 页面广播 state。
 //    消息均为扁平 JSON，Host 侧用简单的字符串字段提取（ExtractJsonStringField），
 //    后续协议复杂化时再替换成正式 JSON 解析库。
+//
+//  ---------------------------------------------------------------------------
+//  鼠标输入（Step 2）
+//  ---------------------------------------------------------------------------
+//    InputRouter 全局捕获鼠标并归一化为显示器局部物理像素坐标后调用本类 OnInput；
+//    OnInput 调用 ICoreWebView2CompositionController::SendMouseInput 注入页面
+//    （MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE），并在 CursorChanged
+//    事件中尽力 SetCursor 跟随页面光标。
 // ============================================================================
 
 #pragma once
@@ -116,6 +124,11 @@ public:
     void SetPaused(bool paused, std::string_view reason = {}) override;
     bool IsPaused() const override { return paused_; }
 
+    // Web 页面可以接收交互输入（Step 2）：InputRouter 把归一化后的鼠标事件转给 OnInput，
+    // 这里再调用 WebView2 的 SendMouseInput 注入页面（MOVE/DOWN/UP/WHEEL/LEAVE）。
+    bool AcceptsInput() const override { return true; }
+    void OnInput(const InputEvent& event) override;
+
 private:
     // 每台显示器一条记录（生命周期与对应宿主窗口绑定）
     struct DisplayEntry
@@ -133,9 +146,12 @@ private:
         EventRegistrationToken navToken = {};            // NavigationCompleted 事件订阅令牌
         EventRegistrationToken processFailedToken = {};  // ProcessFailed 事件订阅令牌
         EventRegistrationToken webMessageToken = {};     // WebMessageReceived（JS 消息）订阅令牌
+        EventRegistrationToken cursorToken = {};         // CursorChanged（页面光标变化）订阅令牌
         bool controllerRequested = false;                // 是否已发起控制器创建（防重复发起）
         bool active = false;                             // 页面是否加载成功（计入 activeCount_）
         bool ready = false;                              // JS 是否已上报 ready（可接收 state 事件）
+        bool inputFailLogged = false;                    // SendMouseInput 失败只记一次日志（防刷屏）
+        bool cursorLogged = false;                       // CursorChanged 日志只记一次
     };
 
     // 按显示器下标查找记录（异步回调里不保存裸指针，避免 DetachAll/erase 后悬空）

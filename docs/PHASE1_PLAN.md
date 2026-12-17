@@ -3,6 +3,7 @@
 > 更新日期：2026-12-17
 > 基线提交：`8d6d663`（自定义 HTML 壁纸 + JS 事件协议 v1 已跑通）
 > Step 1 已完成（2026-12-17）：壁纸包 + Player 抽象 + mpv 视频播放器，验证记录与性能基线见 HANDOFF.md 4.11~4.12
+> Step 2 已完成（2026-12-17）：InputRouter 鼠标交互转发，验证记录见 HANDOFF.md 4.13~4.14
 > 仓库：https://github.com/Mengyks/LiveWallpaper
 > 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
 
@@ -110,13 +111,20 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - 注入 WebView2：调用 `ICoreWebView2CompositionController::SendMouseInput`（MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE），并按需处理 `CursorChanged`；输入移动做速率限制，按下/抬起/滚轮不丢。
 - `Player` 接口预留 `OnInput(const InputEvent&)`，后续 mpv/scene 播放器可响应或忽略。
 
+**落地情况（2026-12-17 完成）**：
+- 新增 `src/host/input_router.{h,cpp}`：控制窗口注册 RawInput 鼠标（`RIDEV_INPUTSINK`，被动不拦截）→ 过滤（播放器可交互 `AcceptsInput()`、未暂停、显示器内、`WindowFromPoint` 根窗口为 `Progman`/`WorkerW`、桌面图标跨进程 `LVM_HITTEST`）→ 屏幕物理坐标换算显示器局部物理像素 → `Player::OnInput`；移动 16ms 限速（由 16ms 定时器 `Tick()` 在下一拍重取 `GetCursorPos`，规避 WM_INPUT 瞬间位置滞后），按下/抬起/滚轮立即转发不丢；桌面图标默认不转发，`LWP_INPUT_OVER_ICONS=1` 为临时开关；`LWP_INPUT_LOG=1` 逐事件调试日志（默认仅状态切换日志）。
+- `Player` 接口：`InputEvent` 增加 `displayIndex/mouseButtons/modifiers`；新增 `AcceptsInput()`（`WebPlayer` 返回 true，`VideoPlayer` 保持默认 false 忽略输入）。
+- `WebPlayer::OnInput`：MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE → `ICoreWebView2CompositionController::SendMouseInput`（`virtualKeys` 含鼠标键与 Shift/Ctrl；WebView2 无 Alt 位）；订阅 `CursorChanged` 并尽力 `SetCursor` 跟随页面光标。
+- `App`：`WM_INPUT` 分发、`Start/Stop/Reset/SetMonitors/SetPlayer/Tick` 生命周期接入（重挂/Explorer 重启自动恢复转发，暂停热键立即补发 LEAVE）。
+- 验证摘要：`black-hole.html` 光斑跟随（亮度差定量）、面板“引力透镜”开关与“时间倍率”滑块拖拽（需 `LWP_INPUT_OVER_ICONS=1`，因为本机桌面图标压在滑块行上）、普通应用窗口/桌面图标默认不转发且图标可正常选中、暂停门控、重挂/Explorer 重启恢复、默认日志无刷屏均通过；多屏坐标逻辑已写并注释但本机单屏待实测；`CursorChanged` 光标形状跟随未单独肉眼确认；连续输入 CPU 未单独采样。详见 HANDOFF.md 4.13~4.14。
+
 **验收标准**
-- [ ] `black-hole.html`：鼠标移动时 `pointermove` 光斑跟随；右侧控制面板按钮、滑块可通过鼠标点击/拖动响应。
-- [ ] 在普通应用窗口（浏览器、编辑器等）上操作时不会误触发壁纸点击。
-- [ ] 点击桌面图标时行为符合选定的图标冲突策略（不破坏图标正常选中/双击）。
-- [ ] 暂停（`Ctrl+Alt+P`）后壁纸不再接收鼠标事件；恢复后继续。
-- [ ] 重挂/Explorer 重启后输入转发自动恢复；不产生明显 CPU 占用或日志刷屏。
-- [ ] 多屏坐标换算逻辑写完并注释，本机硬件受限时在文档中注明待实测。
+- [x] `black-hole.html`：鼠标移动时 `pointermove` 光斑跟随；右侧控制面板按钮、滑块可通过鼠标点击/拖动响应。
+- [x] 在普通应用窗口（浏览器、编辑器等）上操作时不会误触发壁纸点击。
+- [x] 点击桌面图标时行为符合选定的图标冲突策略（不破坏图标正常选中/双击）。
+- [x] 暂停（`Ctrl+Alt+P`）后壁纸不再接收鼠标事件；恢复后继续。
+- [x] 重挂/Explorer 重启后输入转发自动恢复；不产生明显 CPU 占用或日志刷屏（默认仅状态切换写日志；CPU 数值未单独采样）。
+- [x] 多屏坐标换算逻辑写完并注释，本机硬件受限时在文档中注明待实测。
 
 ---
 

@@ -25,6 +25,7 @@
 
 #include <wrl.h>
 
+#include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -523,15 +524,140 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
             })
             .Get(),
         &entry->processFailedToken);
-    log::Info("WebView2 事件注册：display={} navHr=0x{:08X} failHr=0x{:08X} msgHr=0x{:08X}",
+
+    // （8b）CursorChanged：页面光标形状变化（例如按钮上的手型）。
+    //      桌面 Shell 拥有实际命中窗口，光标并非 WebView2 直接控制；这里尽力调用
+    //      SetCursor 跟随页面光标，每个显示器只记一次日志避免刷屏。
+    const HRESULT cursorEvHr = entry->compController->add_CursorChanged(
+        Microsoft::WRL::Callback<ICoreWebView2CursorChangedEventHandler>(
+            [this, displayIndex](ICoreWebView2CompositionController* sender, IUnknown*) -> HRESULT {
+                HCURSOR cursor = nullptr;
+                if (sender && SUCCEEDED(sender->get_Cursor(&cursor)) && cursor)
+                {
+                    SetCursor(cursor);
+                    if (DisplayEntry* e = FindEntry(displayIndex); e && !e->cursorLogged)
+                    {
+                        e->cursorLogged = true;
+                        log::Info("WebView2 光标变化：display={}（CursorChanged 已收到）",
+                                  displayIndex);
+                    }
+                }
+                return S_OK;
+            })
+            .Get(),
+        &entry->cursorToken);
+    log::Info("WebView2 事件注册：display={} navHr=0x{:08X} failHr=0x{:08X} msgHr=0x{:08X} "
+              "cursorHr=0x{:08X}",
               displayIndex, static_cast<unsigned>(navEvHr), static_cast<unsigned>(failEvHr),
-              static_cast<unsigned>(msgEvHr));
+              static_cast<unsigned>(msgEvHr), static_cast<unsigned>(cursorEvHr));
 
     // （9）开始导航到映射后的壁纸页面（entryPage_ 由调用方指定，如 index.html 或 black-hole.html）
     const std::wstring url = L"https://wallpaper.local/" + EncodeUrlPath(entryPage_);
     const HRESULT navHr = entry->webview->Navigate(url.c_str());
     log::Info("WebView2 发起导航：display={} url={} hr=0x{:08X}", displayIndex,
               WideToUtf8(url), static_cast<unsigned>(navHr));
+}
+
+// 宿主输入路由（Step 2）：InputRouter 把全局鼠标事件归一化为“显示器局部物理像素坐标”，
+// 这里转换成 WebView2 的 SendMouseInput 调用。坐标正好等于 put_Bounds 设置的客户区
+// （左上角 0,0），所以可以直接作为 POINT 传入。
+//   - MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE 一一映射到 COREWEBVIEW2_MOUSE_EVENT_KIND；
+//   - virtualKeys 带上当前按下的鼠标键与 Shift/Ctrl（WebView2 的 VIRTUAL_KEYS 没有 Alt 位）；
+//   - 键盘事件（KeyDown/KeyUp）留给 Step 4。
+void WebPlayer::OnInput(const InputEvent& event)
+{
+    DisplayEntry* entry = FindEntry(event.displayIndex);
+    if (!entry || !entry->compController)
+    {
+        return;
+    }
+    // 暂停时 InputRouter 已不转发新事件；这里只允许 LEAVE 通过，让页面清除悬停状态
+    if (paused_ && event.type != InputEvent::Type::Leave)
+    {
+        return;
+    }
+
+    COREWEBVIEW2_MOUSE_EVENT_KIND kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE;
+    UINT32 mouseData = 0;
+    switch (event.type)
+    {
+    case InputEvent::Type::MouseMove:
+        kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MOVE;
+        break;
+    case InputEvent::Type::MouseDown:
+        if (event.button == 1)
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_DOWN;
+        }
+        else if (event.button == 2)
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_DOWN;
+        }
+        else
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_DOWN;
+        }
+        break;
+    case InputEvent::Type::MouseUp:
+        if (event.button == 1)
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_RIGHT_BUTTON_UP;
+        }
+        else if (event.button == 2)
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_MIDDLE_BUTTON_UP;
+        }
+        else
+        {
+            kind = COREWEBVIEW2_MOUSE_EVENT_KIND_LEFT_BUTTON_UP;
+        }
+        break;
+    case InputEvent::Type::Wheel:
+        kind = COREWEBVIEW2_MOUSE_EVENT_KIND_WHEEL;
+        // mouseData 按有符号 32 位解释（WM_MOUSEWHEEL 语义：120 为一格）
+        mouseData = static_cast<UINT32>(static_cast<INT32>(event.wheelDelta));
+        break;
+    case InputEvent::Type::Leave:
+        kind = COREWEBVIEW2_MOUSE_EVENT_KIND_LEAVE;
+        break;
+    default:
+        return;  // 键盘事件 Step 4 再接入
+    }
+
+    COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS virtualKeys = COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_NONE;
+    if (event.mouseButtons & input_flags::kMouseButtonLeft)
+    {
+        virtualKeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_LEFT_BUTTON;
+    }
+    if (event.mouseButtons & input_flags::kMouseButtonRight)
+    {
+        virtualKeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_RIGHT_BUTTON;
+    }
+    if (event.mouseButtons & input_flags::kMouseButtonMiddle)
+    {
+        virtualKeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_MIDDLE_BUTTON;
+    }
+    if (event.modifiers & input_flags::kModifierShift)
+    {
+        virtualKeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_SHIFT;
+    }
+    if (event.modifiers & input_flags::kModifierCtrl)
+    {
+        virtualKeys |= COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS_CONTROL;
+    }
+
+    POINT point = {};
+    point.x = static_cast<LONG>(std::lround(event.x));
+    point.y = static_cast<LONG>(std::lround(event.y));
+    const HRESULT hr = entry->compController->SendMouseInput(kind, virtualKeys, mouseData, point);
+    // LEAVE 是尽力而为（宿主窗口销毁/控制器重建瞬间可能返回无效状态），失败不告警；
+    // 其他事件失败只记一次，避免鼠标移动高频刷屏。
+    if (FAILED(hr) && event.type != InputEvent::Type::Leave && !entry->inputFailLogged)
+    {
+        entry->inputFailLogged = true;
+        log::Warn("WebView2 SendMouseInput 失败：display={} type={} hr=0x{:08X}",
+                  event.displayIndex, static_cast<int>(event.type), static_cast<unsigned>(hr));
+    }
 }
 
 // 处理 JS 发来的消息（协议 v1，详见 web_player.h 顶部说明）：
@@ -649,6 +775,11 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     }
     if (entry.compController)
     {
+        if (entry.cursorToken.value != 0)
+        {
+            entry.compController->remove_CursorChanged(entry.cursorToken);
+            entry.cursorToken = {};
+        }
         entry.compController->put_RootVisualTarget(nullptr);  // 断开 visual
     }
     if (entry.controller)
@@ -665,6 +796,9 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     entry.active = false;
     entry.ready = false;
     entry.webMessageToken = {};
+    entry.cursorToken = {};
+    entry.inputFailLogged = false;
+    entry.cursorLogged = false;
 }
 
 }  // namespace lwp::players

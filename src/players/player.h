@@ -44,7 +44,20 @@ struct DisplayTarget
     IDCompositionDevice* dcomp = nullptr;         // 宿主 DComp 设备（改 visual 后需 Commit）
 };
 
-// 输入事件（Step 2 InputRouter 接入时使用；当前所有 Player 的 OnInput 都是空实现）
+// 输入事件的按键/修饰键位掩码（InputRouter 填充，播放器按需转换；
+// 例如 WebPlayer 转成 COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS）
+namespace input_flags {
+
+constexpr std::uint32_t kMouseButtonLeft = 1u << 0;    // 鼠标左键按下中
+constexpr std::uint32_t kMouseButtonRight = 1u << 1;   // 鼠标右键按下中
+constexpr std::uint32_t kMouseButtonMiddle = 1u << 2;  // 鼠标中键按下中
+constexpr std::uint32_t kModifierShift = 1u << 0;      // Shift 按下
+constexpr std::uint32_t kModifierCtrl = 1u << 1;       // Ctrl 按下
+constexpr std::uint32_t kModifierAlt = 1u << 2;        // Alt 按下
+
+}  // namespace input_flags
+
+// 输入事件（Step 2 InputRouter 捕获全局鼠标后归一化，交给 Player::OnInput）
 struct InputEvent
 {
     enum class Type
@@ -53,17 +66,20 @@ struct InputEvent
         MouseDown,
         MouseUp,
         Wheel,
-        KeyDown,
-        KeyUp,
-        Leave
+        KeyDown,  // 键盘事件（Step 4 使用）
+        KeyUp,    // 键盘事件（Step 4 使用）
+        Leave     // 光标离开壁纸/暂停/被图标或窗口挡住：页面应结束悬停
     };
 
     Type type = Type::MouseMove;
-    int button = 0;        // 鼠标按键：0=左 1=右 2=中
-    int wheelDelta = 0;    // 滚轮增量
-    float x = 0.0f;        // 相对显示器左上角的物理像素坐标
+    std::size_t displayIndex = 0;  // 目标显示器下标（与 DisplayTarget::displayIndex 一致）
+    int button = 0;                // 鼠标按键：0=左 1=右 2=中（Down/Up 事件用）
+    int wheelDelta = 0;            // 垂直滚轮增量（WM_MOUSEWHEEL 语义：120 为一格，正=向前/上）
+    float x = 0.0f;                // 相对目标显示器左上角的物理像素坐标
     float y = 0.0f;
-    std::uint32_t keyCode = 0;  // 虚拟键码（键盘事件用）
+    std::uint32_t mouseButtons = 0;  // 事件发生时按下的鼠标键（input_flags::kMouseButton*）
+    std::uint32_t modifiers = 0;     // Shift/Ctrl/Alt（input_flags::kModifier*）
+    std::uint32_t keyCode = 0;       // 虚拟键码（键盘事件用）
 };
 
 // 播放器抽象：由 PlayerRegistry 按壁纸包 type 创建，App 只持有本接口指针
@@ -97,8 +113,12 @@ public:
     // 是否已有内容生效并覆盖显示（此时 App 跳过底层演示动画的 Present 并隐藏演示 visual）
     virtual bool HasActiveContent() const = 0;
 
+    // 该播放器是否接收交互输入（WebPlayer 返回 true；mpv 视频壁纸等返回 false，
+    // InputRouter 会跳过命中测试/转发，避免无谓开销）
+    virtual bool AcceptsInput() const { return false; }
+
     // 宿主服务事件入口：Step 2 的 InputRouter 会把鼠标事件分发到这里。
-    // 不需要输入的播放器保持默认空实现即可。
+    // 不需要输入的播放器保持默认空实现即可（mpv/scene 播放器可按需覆盖）。
     virtual void OnInput(const InputEvent&) {}
 };
 

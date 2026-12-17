@@ -14,7 +14,8 @@
 //    - 两类窗口：
 //        a) 控制窗口（LWPController）：隐藏的顶层窗口。
 //           负责收 TaskbarCreated 广播（只发给顶层窗口）、热键、定时器、
-//           WM_DISPLAYCHANGE、WM_POWERBROADCAST、WM_WTSSESSION_CHANGE。
+//           WM_DISPLAYCHANGE、WM_POWERBROADCAST、WM_WTSSESSION_CHANGE，
+//           以及 RawInput 的 WM_INPUT（鼠标输入旁路捕获，Step 2）。
 //        b) 宿主窗口（LWPHostWindow，由 DesktopLayer 创建）：
 //           每个显示器一个，WS_CHILD 挂在 Progman（或经典 WorkerW）下，
 //           画面上屏靠 RenderHost 的 DComp visual 树 + Player 的内容
@@ -57,7 +58,18 @@
 //    - 包缺失/校验失败/类型不支持/播放器启动失败：日志写明原因，回退演示动画。
 //
 //  ---------------------------------------------------------------------------
-//  5. 兜底（失败时不弄坏桌面）
+//  5. 鼠标输入路由（Step 2）
+//  ---------------------------------------------------------------------------
+//    - InputRouter 在控制窗口上注册 RawInput 鼠标（RIDEV_INPUTSINK）→ WM_INPUT；
+//    - 过滤：播放器存在且可交互（AcceptsInput）、未暂停、光标在桌面区域（根窗口
+//      是 Progman/WorkerW）、不在桌面图标上（默认策略；LVM_HITTEST 跨进程判断）；
+//    - 坐标换算为显示器局部物理像素后调用 Player::OnInput → WebPlayer 转成
+//      WebView2 SendMouseInput；16ms 渲染定时器里 Tick() 冲刷被限速的移动；
+//    - 重建（RebuildDesktop）时 SetMonitors 更新布局；Teardown/外部窗口销毁时
+//      Reset 清空状态；退出时 Stop 注销 RawInput。
+//
+//  ---------------------------------------------------------------------------
+//  6. 兜底（失败时不弄坏桌面）
 //  ---------------------------------------------------------------------------
 //    - 图形初始化失败：报错退出，不创建/触碰任何桌面窗口；
 //    - DesktopLayer::Setup / RenderHost::BindAll 失败：各自完整回滚，看门狗重试；
@@ -73,6 +85,7 @@
 #include "common/text.h"
 #include "core/wallpaper_package.h"
 #include "host/desktop_layer.h"
+#include "host/input_router.h"
 #include "host/render_host.h"
 #include "players/player.h"
 #include "players/player_registry.h"
@@ -160,6 +173,7 @@ private:
     host::DesktopLayer layer_;       // 桌面挂载层（HWND 树）
     host::RenderHost renderer_;      // D3D11/DComp 渲染宿主（演示动画 + visual 树）
     std::unique_ptr<players::Player> player_;  // 当前壁纸播放器（Registry 按包类型创建；空=仅演示动画）
+    host::InputRouter inputRouter_;  // 鼠标输入路由（RawInput → 过滤/换算 → Player::OnInput）
     UINT taskbarCreatedMsg_ = 0;     // RegisterWindowMessage(L"TaskbarCreated") 的返回值
     bool sessionNotifyRegistered_ = false;  // WTS 会话通知是否注册成功
     bool graphicsReady_ = false;     // 图形设备当前是否可用
@@ -179,6 +193,7 @@ App::App(HINSTANCE instance)
 App::~App()
 {
     // 兜底清理；正常退出路径在 Run() 末尾已经清理过，这里重复调用是幂等的
+    inputRouter_.Stop();
     TeardownDesktop();
     if (player_)
     {
@@ -236,6 +251,10 @@ int App::Run()
     // TaskbarCreated 是 Shell 注册的广播消息，必须在运行时取 ID（不是固定值）
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
+    // ---- 第 4b 步：鼠标输入路由（RawInput 鼠标 → WM_INPUT 投递到控制窗口）----
+    // 失败不致命：壁纸照常显示，只是没有鼠标交互（InputRouter 内部已写日志）
+    inputRouter_.Start(ctrl_);
+
     // ---- 第 5 步：全局热键 ----
     // 本机可能被其他程序占用（RegisterHotKey 返回 1409），失败只记警告不致命
     if (!RegisterHotKey(ctrl_, kHotkeyQuit, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'))
@@ -286,8 +305,10 @@ int App::Run()
     }
 
     // ---- 第 10 步：退出清理（顺序很重要）----
-    // 先断播放器（WebView2 控制器 / mpv 进程）→ 再释放 DComp/交换链 → 最后销毁宿主窗口，避免悬空引用
+    // 先停输入捕获 → 再断播放器（WebView2 控制器 / mpv 进程）→ 释放 DComp/交换链 →
+    // 最后销毁宿主窗口，避免悬空引用
     log::Info("开始退出：卸载壁纸并释放图形资源");
+    inputRouter_.Stop();
     TeardownDesktop();
     if (player_)
     {
@@ -372,6 +393,8 @@ void App::StartPlayer()
     log::Info("{} 播放器启动中（包：{}，入口：{}）", text::WideToUtf8(package.type),
               text::WideToUtf8(package.id), text::WideToUtf8(package.entry));
     player_ = std::move(player);
+    // 播放器创建后立即交给输入路由（Start 会在控制窗口创建后单独注册 RawInput）
+    inputRouter_.SetPlayer(player_.get());
 }
 
 bool App::RegisterCtrlClass()
@@ -437,9 +460,11 @@ bool App::DesktopStillValid() const
 }
 
 // 卸载当前所有壁纸窗口与绑定资源（重建前的第一步，或退出清理）。
-// 顺序：先卸载播放器内容（断开 visual / 结束 mpv），再释放 DComp/交换链，最后销毁宿主窗口。
+// 顺序：先清空输入路由状态，再卸载播放器内容（断开 visual / 结束 mpv），
+// 再释放 DComp/交换链，最后销毁宿主窗口。
 void App::TeardownDesktop()
 {
+    inputRouter_.Reset();  // 清空“正在转发”状态与暂存移动（页面随后卸载，不发 LEAVE）
     if (player_)
     {
         player_->DetachAll();
@@ -501,6 +526,9 @@ bool App::RebuildDesktop()
                   r.left, r.top);
     }
 
+    // 输入路由的显示器布局与本次挂载保持一致（下标 = DisplayIndex；重建后自动恢复转发）
+    inputRouter_.SetMonitors(monitors);
+
     // 4) 把播放器内容挂到每台显示器上（WebView2 挂 overlay visual；mpv 起子进程嵌宿主窗口）。
     //    Attach 失败不致命：底层演示动画仍然可用，App 的 OnRenderTimer 会继续兜底。
     if (player_)
@@ -547,6 +575,7 @@ void App::OnHostWindowDestroyed(HWND hwnd)
 {
     log::Warn("宿主窗口被外部销毁（hwnd=0x{:X}），释放其渲染资源",
               reinterpret_cast<uintptr_t>(hwnd));
+    inputRouter_.Reset();  // 停止转发并清空状态，重建成功后自动恢复
     if (player_)
     {
         player_->DetachAll();
@@ -561,6 +590,9 @@ void App::OnHostWindowDestroyed(HWND hwnd)
 // 播放器内容失效（页面加载失败 / mpv 退出或播放错误）时恢复演示 visual 并继续画兜底动画。
 void App::OnRenderTimer()
 {
+    // 输入路由节拍（每 16ms）：冲刷被限速暂存的鼠标移动、暂停时补发 LEAVE
+    inputRouter_.Tick();
+
     const bool contentActive = player_ && player_->HasActiveContent();
     if (contentActive)
     {
@@ -699,6 +731,8 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             const bool paused = !app->player_->IsPaused();
             log::Info("收到暂停/恢复热键 Ctrl+Alt+P → {}", paused ? "暂停" : "恢复");
             app->player_->SetPaused(paused, "hotkey");
+            // 暂停后立即 Tick：不必等下一次鼠标事件就向页面补发 LEAVE、停止转发
+            app->inputRouter_.Tick();
         }
         return 0;
 
@@ -712,6 +746,12 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             app->OnWatchdogTimer();  // 500ms：巡检/自愈
         }
         return 0;
+
+    case WM_INPUT:
+        // RawInput 鼠标事件（Step 2）：交给 InputRouter 过滤/坐标换算/转发给播放器；
+        // 处理完必须交给 DefWindowProc，让系统完成 RawInput 缓冲区清理。
+        app->inputRouter_.OnRawInput(reinterpret_cast<HRAWINPUT>(lParam));
+        return DefWindowProcW(hwnd, msg, wParam, lParam);
 
     case WM_DISPLAYCHANGE:
         // 分辨率/显示器拓扑变化：显示器矩形可能变了，直接按新布局重建

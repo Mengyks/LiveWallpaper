@@ -20,6 +20,7 @@ add_executable(LiveWallpaper WIN32
     src/core/app.cpp
     src/core/wallpaper_package.cpp
     src/host/desktop_layer.cpp
+    src/host/input_router.cpp
     src/host/render_host.cpp
     src/players/player_registry.cpp
     src/players/web/web_player.cpp

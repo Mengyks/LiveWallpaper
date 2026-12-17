@@ -22,6 +22,7 @@
 //    core/wallpaper_package   壁纸包加载与校验（wallpaper.json / 旧 --wallpaper 兼容）
 //    host/desktop_layer       桌面挂载层：HWND 树操作、z 序看门狗（窗口挂到图标层下方）
 //    host/render_host         DComp 渲染宿主：D3D11/DXGI/DComp、组合交换链、visual 树
+//    host/input_router        鼠标输入路由（RawInput 全局捕获 → 过滤/换算 → Player::OnInput）
 //    players/player           Player 抽象接口（统一生命周期）
 //    players/player_registry  按壁纸包 type 创建播放器
 //    players/web/web_player   WebView2 composition hosting 播放器（type: web）

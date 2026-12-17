@@ -8,6 +8,7 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 - **Phase 1 MVP 已跑通**：同进程 WebView2（composition hosting）加载本地 HTML 页面，循环播放本地 MP4 视频壁纸；WebView2 不可用或缺少视频时自动回退到演示动画。
 - **JS 事件协议 v1 已接入**：Web 壁纸页面 `ready` 上报、宿主 `state`（暂停/恢复）下发、JS 执行后回传 `state`、视频 `error` 上报；`Ctrl+Alt+P` 热键可切换暂停/恢复（对 web 与 video 播放器均生效）。
 - **Step 1 已完成（壁纸包 + Player 抽象 + mpv 视频播放器）**：`wallpaper.json` 壁纸包加载与校验、`Player` 统一接口与 `PlayerRegistry`（`web` → WebView2、`video` → mpv 子进程）；本地视频文件可经 mpv 硬解循环播放并支持暂停/恢复。完整暂停策略与配置界面尚未实现。
+- **Step 2 已完成（InputRouter 鼠标交互转发）**：RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 桌面/图标/暂停过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`（移动/按下/抬起/滚轮/拖拽/离开）；移动限速 16ms，按下/抬起/滚轮不丢；普通应用窗口与暂停状态不转发；桌面图标默认不转发（`LWP_INPUT_OVER_ICONS=1` 可临时开启）；页面光标变化（`CursorChanged`）尝试跟随。
 
 ## 构建
 
@@ -95,10 +96,22 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 说明：
 
-- Web 壁纸：WebView2 通过虚拟主机 `https://wallpaper.local/` 映射包根目录；任意自包含 HTML/CSS/JS/Canvas 页面均可渲染。目前**尚未做鼠标/键盘输入转发**（Step 2/4）。
+- Web 壁纸：WebView2 通过虚拟主机 `https://wallpaper.local/` 映射包根目录；任意自包含 HTML/CSS/JS/Canvas 页面均可渲染。鼠标交互已支持（Step 2，见下文“鼠标交互”）；键盘输入尚未转发（Step 4）。
 - 视频壁纸：mpv 子进程以 `--wid=<宿主窗口>` 嵌入宿主窗口，`vo=gpu`（`gpu-context=d3d11`）+ `--hwdec` 硬解、`--panscan=1.0` 等比铺满裁切、`--loop-file=inf`、默认静音；暂停/恢复经命名管道 JSON IPC 下发。`mpv.exe` 查找顺序：环境变量 `LWP_MPV`（可指 exe 或目录）→ `<exe目录>\mpv\mpv.exe` → `<exe目录>\mpv.exe` → `<程序目录>\..\..\third_party\mpv\mpv.exe`。
 - 页面如需使用宿主事件协议（`ready/state/error`），需自行接入 `window.chrome.webview`（参考 `assets/wallpapers/demo-video/index.html`）；不接入也不影响页面渲染。mpv 视频壁纸由宿主直接通过 IPC 暂停/恢复。
 - 性能基线（1080p H.264 视频、2560×1600@200%、3 秒采样，详见 [HANDOFF.md](HANDOFF.md)）：mpv 总内存约 404MB / CPU 7.3% 单核 / GPU 16.0%；WebView2 `<video>` 约 721MB / 16.4% 单核 / 30.0%。
+
+### 鼠标交互（Step 2）
+
+`web` 壁纸页面现在可以像普通网页一样响应鼠标移动、悬停、点击、滚轮、拖拽（例如 `test_resource/black-hole.html` 的光斑、控制面板开关与滑块）：
+
+- **捕获**：`src/host/input_router.cpp` 在隐藏控制窗口上注册 RawInput 鼠标（`RIDEV_INPUTSINK`），被动监听全局鼠标，不拦截也不消耗系统输入。
+- **过滤**：仅当当前播放器可交互（`web`）、未暂停、光标位于桌面区域（`WindowFromPoint` 顶层根窗口为 `Progman`/`WorkerW`）且不在桌面图标上时才转发；普通应用窗口、任务栏、桌面右键菜单等不转发。`Ctrl+Alt+P` 暂停后立即停止转发并发送 LEAVE；恢复后继续。
+- **桌面图标策略**：默认**不转发**图标区域（用桌面图标 `SysListView32` 的跨进程 `LVM_HITTEST` 判断），点击图标仍由 Shell 正常选中/双击；设置环境变量 `LWP_INPUT_OVER_ICONS=1` 可在图标上同时转发给壁纸（此时桌面图标也会同时收到真实鼠标事件，后续设置界面会接管该开关）。
+- **坐标与注入**：屏幕物理像素 → 显示器局部物理像素（支持副屏负坐标；多屏按每显示器一个宿主窗口/播放器条目的 per-monitor 布局设计），由 `WebPlayer::OnInput` 调用 `SendMouseInput`（MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE）；`CursorChanged` 事件中尽力 `SetCursor` 跟随页面光标。
+- **限速**：鼠标移动最多每 16ms 转发一次（合并为最新位置）；按下/抬起/滚轮立即转发不丢失，发送前强制冲刷当前位置。日志默认只在“开始/停止向显示器转发”时各记一条，不刷屏。
+- **调试**：`LWP_INPUT_LOG=1` 会记录每个转发事件（便于排查坐标/事件问题）。
+- **限制**：跨屏 span/duplicate 布局未实现，多屏本机未实测；键盘与输入法在 Step 4 接入；`pointer` 权限暂未用 manifest 门控（Step 4 统一权限模型）；mpv 视频壁纸不接收鼠标输入。
 
 | 热键 | 作用 |
 |---|---|
@@ -127,7 +140,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 src\
   common\     日志（log）、最小 JSON 解析（json）、编码转换（text）
   core\       主服务（app）、壁纸包（wallpaper_package：wallpaper.json 解析/校验）
-  host\       桌面挂载层（desktop_layer）+ DComp 渲染宿主（render_host）
+  host\       桌面挂载层（desktop_layer）+ DComp 渲染宿主（render_host）+ 鼠标输入路由（input_router）
   players\    player（Player 抽象接口）、player_registry（按壁纸包 type 创建）
     web\      web_player（WebView2 composition hosting）
     video\    video_player（mpv 子进程 + JSON IPC）
