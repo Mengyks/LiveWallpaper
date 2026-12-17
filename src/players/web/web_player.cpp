@@ -159,18 +159,21 @@ WebPlayer::~WebPlayer()
 
 // 启动：只创建一次 WebView2 环境（浏览器进程在这一步起来）。
 // 异步回调里拿到环境后，把先到达的 Attach 条目补发控制器创建。
-bool WebPlayer::Start(const std::wstring& assetDir, const std::wstring& entryPage)
+bool WebPlayer::Start(const core::WallpaperPackage& package)
 {
     if (envRequested_)
     {
         return true;  // 幂等：环境只需要创建一次
     }
-    if (assetDir.empty())
+    // 包加载阶段已校验 root/entry 非空且入口文件存在；这里再兜底一次
+    const std::wstring assetDir = package.root.wstring();
+    const std::wstring entryPage = package.entry;
+    if (assetDir.empty() || entryPage.empty())
     {
         return false;
     }
     assetDir_ = assetDir;
-    entryPage_ = entryPage.empty() ? L"index.html" : entryPage;
+    entryPage_ = entryPage;
 
     const std::wstring userDataFolder = WebViewUserDataFolder();
 
@@ -231,9 +234,13 @@ void WebPlayer::Shutdown()
 }
 
 // 为某台显示器登记一条记录，并在环境就绪时发起控制器创建（异步）。
-void WebPlayer::Attach(std::size_t displayIndex, HWND hwnd, const RECT& monitorRect,
-                       IDCompositionVisual* rootVisual, IDCompositionDevice* dcomp)
+void WebPlayer::Attach(const DisplayTarget& target)
 {
+    const std::size_t displayIndex = target.displayIndex;
+    HWND hwnd = target.hwnd;
+    const RECT& monitorRect = target.monitorRect;
+    IDCompositionVisual* rootVisual = target.overlayVisual;
+    IDCompositionDevice* dcomp = target.dcomp;
     if (!hwnd || !rootVisual || !dcomp)
     {
         return;

@@ -129,6 +129,45 @@ void RenderHost::UnbindAll()
         ReleaseSlot(slot);
     }
     slots_.clear();
+    demoContentEnabled_ = true;  // 槽位全部释放后回到初始状态（下次 BindAll 新建的 visual 带演示内容）
+}
+
+void RenderHost::SetDemoContentEnabled(bool enabled)
+{
+    if (demoContentEnabled_ == enabled)
+    {
+        return;
+    }
+    demoContentEnabled_ = enabled;
+    if (!dcomp_)
+    {
+        return;
+    }
+
+    // 只改根 visual 的内容：enabled=true 恢复为演示交换链，false 清空（子 overlay visual 不受影响）
+    bool changed = false;
+    for (Slot& slot : slots_)
+    {
+        if (!slot.visual)
+        {
+            continue;
+        }
+        const HRESULT hr = slot.visual->SetContent(enabled ? slot.swapChain.Get() : nullptr);
+        if (FAILED(hr))
+        {
+            log::Warn("设置演示 visual 内容失败：hr=0x{:08X}", static_cast<unsigned>(hr));
+            continue;
+        }
+        changed = true;
+    }
+    if (changed)
+    {
+        const HRESULT hr = dcomp_->Commit();
+        if (FAILED(hr))
+        {
+            log::Error("提交演示 visual 显隐失败：hr=0x{:08X}", static_cast<unsigned>(hr));
+        }
+    }
 }
 
 void RenderHost::UnbindWindow(HWND hwnd)

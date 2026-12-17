@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "id": "demo-video",
+  "title": "演示视频壁纸",
+  "type": "web",
+  "entry": "index.html",
+  "requiredFiles": ["video.mp4"],
+  "permissions": [],
+  "arguments": {}
+}

@@ -16,11 +16,33 @@ endif()
 add_executable(LiveWallpaper WIN32
     src/main.cpp
     src/common/log.cpp
+    src/common/json.cpp
     src/core/app.cpp
+    src/core/wallpaper_package.cpp
     src/host/desktop_layer.cpp
     src/host/render_host.cpp
+    src/players/player_registry.cpp
     src/players/web/web_player.cpp
+    src/players/video/video_player.cpp
 )
+
+# 把 mpv 随程序分发到输出目录（third_party/mpv 由 scripts/fetch_mpv.ps1 下载，不入库；
+# 缺失时跳过，VideoPlayer 会在运行时日志提示未找到 mpv 并回退演示动画）
+# 只复制运行必需的文件：mpv.exe 与随包分发的 d3dcompiler_43.dll
+set(MPV_DIR "${CMAKE_SOURCE_DIR}/third_party/mpv")
+if(EXISTS "${MPV_DIR}/mpv.exe")
+    add_custom_target(copy_mpv ALL
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/bin/mpv"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MPV_DIR}/mpv.exe"
+            "${CMAKE_BINARY_DIR}/bin/mpv/mpv.exe"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${MPV_DIR}/d3dcompiler_43.dll"
+            "${CMAKE_BINARY_DIR}/bin/mpv/d3dcompiler_43.dll"
+        COMMENT "复制 mpv 到输出目录"
+    )
+    add_dependencies(LiveWallpaper copy_mpv)
+endif()
 
 target_include_directories(LiveWallpaper PRIVATE
     src

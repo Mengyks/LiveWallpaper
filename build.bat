@@ -29,6 +29,13 @@ if not exist "third_party\webview2\build\native\include\WebView2.h" (
   if errorlevel 1 exit /b 1
 )
 
+rem mpv 为视频（mpv）播放器后端，缺失时仅提示并继续构建（运行时视频包会回退演示动画）
+if not exist "third_party\mpv\mpv.exe" (
+  echo [build] 未找到 mpv，正在下载...
+  powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\fetch_mpv.ps1"
+  if errorlevel 1 echo [build] 下载 mpv 失败：mpv 视频壁纸不可用，继续构建...
+)
+
 if not exist build mkdir build
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if errorlevel 1 exit /b 1

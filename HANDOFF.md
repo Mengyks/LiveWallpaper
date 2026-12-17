@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A 已完成；Phase 1 MVP（WebView2 视频壁纸 + JS 事件协议 v1 + 自定义 HTML 壁纸）已跑通** —— 同进程 WebView2 composition hosting 播放本地 MP4/任意 HTML 页面，演示动画作兜底；待补鼠标输入转发、暂停策略/配置/性能优化
+> 当前阶段：**阶段 A、Phase 1 MVP 与 Step 1（壁纸包 + Player 抽象 + mpv 视频播放器）已完成** —— `wallpaper.json` 壁纸包 + `Player`/`PlayerRegistry` 统一播放器接口；`type: web` 走同进程 WebView2 composition hosting，`type: video` 走 mpv 子进程（`--wid` 嵌入宿主窗口、D3D11 硬解、JSON IPC 暂停/恢复）；演示动画兜底。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 2 鼠标输入转发
 
 ---
 
@@ -39,28 +39,38 @@ LiveWallpaper\                   ← 仓库根目录
 ├─ README.md                      ← 项目简介与构建说明
 ├─ docs\PHASE1_PLAN.md            ← Phase 1 后续落地顺序（接口/输入/音频/协议/多进程）
 ├─ CMakeLists.txt                 ← CMake 构建定义（C++20，WIN32 可执行文件）
-├─ build.bat                      ← 构建脚本（vcvars + CMake/Ninja，Release）
+├─ build.bat                      ← 构建脚本（vcvars + CMake/Ninja，Release；自动补 WebView2 SDK 与 mpv）
 ├─ .gitignore                     ← 忽略构建产物、本机配置、third_party、本地视频
 ├─ .vscode\
 │   ├─ tasks.json                 ← Ctrl+Shift+B 调 build.bat
 │   └─ launch.json                ← F5 用 cppvsdbg 调试 build\bin\LiveWallpaper.exe
-├─ scripts\fetch_webview2.ps1     ← 下载 WebView2 SDK（1.0.4402.50）到 third_party\webview2（不入库）
+├─ scripts\
+│   ├─ fetch_webview2.ps1         ← 下载 WebView2 SDK（1.0.4402.50）到 third_party\webview2（不入库）
+│   └─ fetch_mpv.ps1              ← 下载 mpv Windows 构建（shinchiro）到 third_party\mpv（不入库）
 ├─ assets\wallpapers\demo-video\
-│   ├─ index.html                 ← 全屏 <video autoplay loop muted> 视频壁纸页
+│   ├─ wallpaper.json             ← 默认壁纸包清单（type=web，entry=index.html，requiredFiles=video.mp4）
+│   ├─ index.html                 ← 全屏 <video autoplay loop muted> 视频壁纸页（JS 协议 v1）
 │   ├─ README.md                  ← 视频素材放置说明
 │   └─ video.mp4                  ← 本地测试/用户视频（不入库）
 ├─ src\
 │   ├─ main.cpp                   ← 入口：DPI、COM、日志、调用 core::RunApp
 │   ├─ common\log.{h,cpp}         ← 最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
-│   ├─ core\app.{h,cpp}           ← 主服务：控制窗口、热键、定时器、看门狗、事件恢复
+│   ├─ common\json.{h,cpp}        ← 最小 JSON 解析器（wallpaper.json、mpv IPC 回复）
+│   ├─ common\text.h              ← UTF-16 ↔ UTF-8 转换
+│   ├─ core\app.{h,cpp}           ← 主服务：控制窗口、热键、定时器、看门狗、事件恢复、播放器编排
+│   ├─ core\wallpaper_package.{h,cpp} ← 壁纸包（wallpaper.json）解析/校验/旧 --wallpaper 兼容
 │   ├─ host\desktop_layer.{h,cpp} ← 桌面挂载层：结构探测、宿主窗口、z 序看门狗
-│   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：设备、交换链、visual、WebView2 叠加层
-│   ├─ players\web\web_player.{h,cpp} ← WebView2 composition hosting 播放器（同进程）
+│   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：设备、交换链、visual、叠加层、演示内容显隐
+│   ├─ players\player.h           ← Player 抽象接口（Start/Attach/DetachAll/SetPaused/HasActiveContent）
+│   ├─ players\player_registry.{h,cpp} ← 按包 type 创建播放器（web / video）
+│   ├─ players\web\web_player.{h,cpp} ← WebView2 composition hosting 播放器（type: web）
+│   ├─ players\video\video_player.{h,cpp} ← mpv 子进程 + JSON IPC 播放器（type: video）
 │   └─ ui\ (空，后续阶段)         ← 设置界面
 ├─ Win32Study\
 │   ├─ Module1\main.cpp           ← 学习用：Win32 窗口 + D3D11 清屏动画（保留）
 │   └─ Module2\main.cpp           ← Phase 0 单文件原版（已被 src 取代，保留作参考）
 ├─ third_party\webview2\          ← WebView2 SDK 本地解压目录（已忽略）
+├─ third_party\mpv\               ← mpv Windows 构建解压目录（已忽略，由 fetch_mpv.ps1 下载）
 └─ build\                         ← 构建目录（已忽略）；产物在 build\bin\LiveWallpaper.exe
 ```
 
@@ -70,15 +80,17 @@ LiveWallpaper\                   ← 仓库根目录
 - 命令行：`cmd /c build.bat`（默认使用本机 VS Build Tools 路径，可用环境变量 `LWP_VS_DIR` 覆盖；CMake/Ninja 优先用 VS 自带版本）；
 - 构建系统：CMake（3.20+）+ Ninja，单配置 Release；新增源文件需加入 `CMakeLists.txt`；
 - WebView2 SDK：`build.bat` 检测到 `third_party\webview2` 缺失时会调用 `scripts\fetch_webview2.ps1` 从 NuGet 下载（可用 `LWP_HTTP_PROXY` 指定代理），SDK 目录不入库；
-- 视频素材：放到 `assets\wallpapers\demo-video\video.mp4`（构建时随 `assets/` 复制到 `build\bin\assets\`；不入库）；缺失时回退清屏色演示动画；
+- mpv：`build.bat` 检测到 `third_party\mpv\mpv.exe` 缺失时会调用 `scripts\fetch_mpv.ps1` 下载最新 `mpv-x86_64-*.7z` 并解压（当前开发机为 v0.42.0-269-gafd386480，20261210 构建；解压依赖 Windows 11 自带 `tar.exe` 或 7z；下载失败只告警不阻塞构建）。CMake 的 `copy_mpv` 目标只复制 `mpv.exe` 与 `d3dcompiler_43.dll` 到 `build\bin\mpv\`；运行时可另用环境变量 `LWP_MPV` 覆盖 mpv.exe 路径；
+- 视频素材：默认 `demo-video` 包（type=web）需要 `assets\wallpapers\demo-video\video.mp4`（构建时随 `assets/` 复制到 `build\bin\assets\`；不入库）；缺失时清单 `requiredFiles` 校验失败并回退清屏色演示动画；`type: video` 壁纸包由 mpv 播放；
 - 运行日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，超过 1 MiB 轮转为 `app.old.log`）。
 
 全局热键（由 `core\app.cpp` 注册）：
 
 | 热键 | 作用 |
 |---|---|
-| `Ctrl+Alt+Q` | 退出程序（销毁宿主窗口，桌面恢复原样） |
+| `Ctrl+Alt+Q` | 退出程序（销毁宿主窗口、结束 mpv 子进程，桌面恢复原样） |
 | `Ctrl+Alt+R` | 强制重新挂载（测恢复逻辑，不用重启 explorer） |
+| `Ctrl+Alt+P` | 暂停/恢复当前壁纸（Web 壁纸经 JS 协议；mpv 经 IPC） |
 
 ---
 
@@ -221,6 +233,53 @@ LiveWallpaper\                   ← 仓库根目录
   - Win+D 截图确认：黑洞页面（Canvas 动画、文字/控制面板）在桌面图标下方完整显示。
   - 该页面没有内置宿主事件桥，所以不会输出 `JS 事件 ready/state` 日志（正常）；页面的 `pointermove` 光斑与按钮 `click` 因无鼠标输入转发暂不响应（见第 5 节）。
 
+### 4.11 Step 1：壁纸包 + Player 抽象 + mpv 视频播放器（2026-12-17 完成）
+
+- **Step 1a：壁纸包 + Player 抽象**
+  - `src/core/wallpaper_package.{h,cpp}`：`WallpaperPackage` 结构与 `LoadWallpaperPackage()`：
+    - 解析 `wallpaper.json` 并校验：`version=1`、`id`、`title`（缺省用 id）、`type`、`entry`、`thumbnail`、`requiredFiles`、`permissions`（白名单 `pointer/keyboard/microphone/network/system-audio`，默认全部拒绝，未知权限判错）、`properties`（仅校验为对象，Step 3 使用）、`arguments`（`loop`/`muted`/`hwdec`/`mpvArgs`，未知键告警忽略）；
+    - 路径安全：`entry`/`thumbnail`/`requiredFiles` 必须为包内相对路径（拒绝绝对路径、盘符、`..`、NUL）；入口文件与必需文件必须存在；
+    - 兼容旧用法（无 `wallpaper.json`）：单 HTML 文件 → 推断 web 包；单视频文件（`.mp4/.webm/.mkv/.mov/.m4v/.avi`）→ 推断 video 包；含 `index.html` 的目录 → 推断 web 包；
+    - 覆盖路径解析 `GetWallpaperOverridePath()`：命令行 `--wallpaper <path>`/`--wallpaper=<path>` > 环境变量 `LWP_WALLPAPER` > 默认 `<exe目录>\assets\wallpapers\demo-video`。
+  - `src/common/json.{h,cpp}`：自研最小递归下降 JSON 解析器（对象/数组/字符串转义与代理对/严格数字/UTF-8 BOM/嵌套深度 64 限制），同时供 `wallpaper.json` 与 mpv IPC 回复解析使用；`src/common/text.h` 提供 UTF-16 ↔ UTF-8 转换。
+  - `src/players/player.h`：`Player` 抽象接口（`Type/Start/Attach/DetachAll/Shutdown/SetPaused/IsPaused/HasActiveContent`，并预留 `OnInput(const InputEvent&)` 给 Step 2）、`DisplayTarget`（显示器下标/宿主窗口/显示器矩形/overlay visual/DComp 设备）、`InputEvent`。
+  - `src/players/player_registry.{h,cpp}`：按 `package.type` 创建播放器（`web` → `WebPlayer`，`video` → `VideoPlayer`；未知类型返回 nullptr 并写告警）。
+  - `WebPlayer` 收编为 `Player` 的 `"web"` 实现（`Start(package)` 用包根目录与入口；`Attach(DisplayTarget)`）；`assets/wallpapers/demo-video/wallpaper.json` 已添加（`type: web`，`entry: index.html`，`requiredFiles: ["video.mp4"]`）。
+  - `core/app.cpp`：`StartWebPlayer` 改为 `StartPlayer`（解析壁纸包 → 日志摘要（id/title/type/entry/root/permissions）→ Registry 创建 → `Start`，任一步失败写明确原因并回退演示动画）；`RebuildDesktop` 组装 `DisplayTarget` 调 `player_->Attach`；`TeardownDesktop`/`OnHostWindowDestroyed`/暂停热键统一走 `Player` 接口；`player_` 是 `unique_ptr<Player>`。
+- **Step 1b：VideoPlayer（mpv 子进程）**
+  - `src/players/video/video_player.{h,cpp}`：每台显示器启动一个 mpv 进程，命令行：`--no-config --load-scripts=no --terminal=no --vo=gpu --gpu-context=d3d11 --hwdec=<arguments.hwdec> --loop-file=inf --mute=yes --osd-level=0 --osc=no --no-input-default-bindings --no-input-terminal --no-border --panscan=1.0 --wid=0x<宿主HWND> --input-ipc-server=\\.\pipe\LiveWallpaper-mpv-<pid>-<显示器>-<序号> [--pause=yes] -- <视频绝对路径>`；额外参数来自 `arguments.mpvArgs`。
+  - IPC：命名管道客户端，**`FILE_FLAG_OVERLAPPED` 异步读写**（避坑见下）；读取线程等待 mpv 创建管道（最多 5s，可被停止事件唤醒）→ 连接 → `observe_property` `vo-configured` / `pause` / `core-idle` 并同步当前暂停状态 → 逐行解析事件（复用 `common/json`）：`vo-configured=true` 置 `active`；`end-file reason=error` 或管道断开置 `active=false` 并回退演示动画。UI 线程写命令用共享状态互斥锁 + 独立写完成事件，最多等 500ms，不会阻塞 UI。
+  - 生命周期：`CloseEntry` 先写 `quit` → 置停止事件 → 等进程最多 300ms → 超时 `TerminateProcess`（再等 2s）→ `CancelSynchronousIo` + join 读取线程；作业对象（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`）保证主进程异常退出时系统结束全部 mpv 子进程；管道名含递增序号防重挂撞名；`paused_` 跨重挂保留（重建时新进程带 `--pause=yes`，IPC 连上后再同步一次）。
+  - mpv 查找顺序：`LWP_MPV`（exe 或目录）→ `<exe目录>\mpv\mpv.exe` → `<exe目录>\mpv.exe` → `<exe目录>\..\..\third_party\mpv\mpv.exe`；`scripts/fetch_mpv.ps1` 下载 `shinchiro/mpv-winbuild-cmake` 最新 `mpv-x86_64-*.7z` 到 `third_party/mpv`（当前 v0.42.0-269-gafd386480）；`CMakeLists.txt` 的 `copy_mpv` 复制 `mpv.exe` + `d3dcompiler_43.dll` 到 `build\bin\mpv\`。
+  - **渲染配合**：`RenderHost` 新增 `DemoContentEnabled()/SetDemoContentEnabled(bool)`（根 visual `SetContent(swapChain/nullptr)` + `Commit`，子 overlay visual 不受影响）；`App::OnRenderTimer` 在 `player_->HasActiveContent()` 为真时隐藏演示内容并停止 Present，失效时恢复演示 visual 并继续画兜底动画。mpv 的 `--wid` 会在宿主窗口内创建子 HWND，清空根 visual 的演示内容后画面即可露出（实测截图确认）。`--panscan=1.0` 等比铺满并裁切，相当于视频版 `object-fit: cover`。
+- **踩坑记录（Step 1）**
+  1. **同步命名管道句柄的读写会互相串行**：最初管道以同步句柄打开，读线程阻塞在 `ReadFile` 时，UI 线程写 `quit`/`pause` 的 `WriteFile` 被卡住 4–6 秒（导致退出/暂停卡顿）。改用 `FILE_FLAG_OVERLAPPED` + `OVERLAPPED` 事件（读等待同时监听数据事件与停止事件；写等待 500ms 超时后用 `CancelIoEx` 取消并等完成）后，退出耗时降到约 250ms。
+  2. **`--wid` 子窗口被 DComp 演示 visual 盖住**：DComp target 为 topmost，演示交换链画面会盖住 mpv 子窗口；必须在播放器 active 时把根 visual 的 `SetContent` 置空（不是隐藏整个 visual，否则子 overlay visual 也被隐藏）。
+  3. **`--pause=yes` 启动时 `vo-configured` 仍会变 true**（mpv 会先显示暂停帧），因此暂停状态下重挂/Explorer 恢复后画面仍可见、截图时序不变。
+  4. **`--wid` 的 HWND 用 `0x%X` 十六进制传入**可用（本机实测）；mpv 自带 `--panscan=1.0` 实现铺满裁切。
+  5. 本机用 `taskkill /F /IM explorer.exe` 后 Explorer 未自动拉起（与早期记录不同），手动 `Start-Process explorer.exe` 后看门狗按预期重建壁纸（旧 mpv 在宿主窗口销毁时退出，`OnHostWindowDestroyed → DetachAll` 清理残留条目）。
+
+### 4.12 Step 1 验证记录（2026-12-17，本机 26H2，单屏 2560×1600@200%）
+
+| 验收项 | 结果 | 证据 |
+|---|---|---|
+| 默认 `demo-video` 包（web）正常加载 | ✅ 通过 | 日志 `壁纸包已加载（默认壁纸包）：id=demo-video title=演示视频壁纸 type=web entry=index.html root=...\assets\wallpapers\demo-video permissions=[无]` → `web 播放器启动中` → `JS 事件 ready` → `隐藏演示动画 visual`；Win+D 截图视频显示，1s 采样 618/1000 像素变化（avgAbsDiff 112.9） |
+| `--wallpaper` 单 HTML（`test_resource\black-hole.html`） | ✅ 通过 | 临时包 `id=black-hole type=web entry=black-hole.html` → 导航 `https://wallpaper.local/black-hole.html` → `isSuccess=true` → 隐藏演示 visual |
+| manifest web 包（目录 / `wallpaper.json` 文件） | ✅ 通过 | `test_resource\web-manifest`（`entry: page.html`, `permissions: ["pointer"]`）日志 `permissions=[pointer]`、导航 `page.html` 加载成功；直接传 `wallpaper.json` 路径同样加载成功 |
+| 无 manifest 旧目录用法 | ✅ 通过 | `test_resource\web-dir-legacy` 推断为 `type=web entry=index.html` 并加载成功 |
+| 校验失败回退（JSON 语法/入口缺失/未知权限/路径不存在/缺必需文件） | ✅ 通过 | 分别日志：`wallpaper.json 解析失败（偏移 82）：JSON 对象的键必须是字符串`、`壁纸入口文件不存在：missing.html`、`permissions 包含未知权限：teleport`、`壁纸包路径不存在`、`壁纸包缺少必需文件：video.mp4`，均回退演示动画且进程不崩溃 |
+| `type: video` 包经 mpv 循环播放（`test_resource\mpv-test`，1080p H.264） | ✅ 通过 | 日志 `VideoPlayer 启动`（mpv 路径/参数）→ `mpv 启动`（完整命令行含 `--wid=0x...`）→ `IPC 已连接` → `文件加载完成` → `视频输出就绪` → `隐藏演示动画 visual`；Win+D 截图确认水母视频在桌面图标下铺满显示；1s 采样 626/1000 像素变化（avgAbsDiff 110.8） |
+| 视频暂停/恢复（`Ctrl+Alt+P`） | ✅ 通过 | 注入 `WM_HOTKEY(id=3)`：日志 `VideoPlayer 暂停状态：paused=true` + `mpv 回传 pause=true`，1s 截图采样 `changed=0`；再按恢复：`paused=false` + `mpv 回传 pause=false`，`changed=710` |
+| 播放中强制重挂（`Ctrl+Alt+R`） | ✅ 通过 | 旧 mpv 约 250ms 内 `quit` 退出，新挂载后新 mpv 启动 + IPC 就绪 + 隐藏演示 visual（等待约 1.5s 后日志 `vo-configured`） |
+| 暂停中强制重挂（暂停状态保持） | ✅ 通过 | 新 mpv 命令行含 `--pause=yes`，连上 IPC 后日志 `mpv 回传 pause=true`、`vo-configured` 仍变 true，截图 `changed=0`；恢复后 `changed=710` |
+| Explorer 重启恢复 | ✅ 通过 | `taskkill /F explorer.exe`（本机未自动拉起）→ 旧 mpv `end-file reason=quit` + 连接断开 + 恢复演示动画 → 看门狗记录 `桌面挂载失败…重试`；手动启动 explorer 后约 5s 内新挂载 + 新 mpv 输出就绪 + 隐藏演示 visual，随后收到 `TaskbarCreated` 校验挂载有效 |
+| mpv 异常退出回退演示动画 | ✅ 通过 | 外部 `taskkill /F mpv.exe` → 日志 `mpv 连接断开…回退演示动画` + `播放器内容不可用，恢复演示动画兜底`；1s 截图采样 `changed=963`（清屏色演示动画） |
+| mpv 缺失兜底 | ✅ 通过 | 临时移走 `build\bin\mpv\mpv.exe` 与 `third_party\mpv\mpv.exe`：日志 `未找到 mpv.exe（查找顺序…）` + `video 播放器启动失败` → 演示动画；恢复后正常 |
+| 单视频文件 `--wallpaper video.mp4` | ✅ 通过 | 推断临时包 `id=video type=video entry=video.mp4`，mpv 正常播放并隐藏演示 visual |
+| 优雅退出与清理 | ✅ 通过 | `WM_CLOSE` → 日志 `请求 mpv 退出（quit 已写入=true）` → `mpv 进程已结束（耗时约 235–250ms）` → `应用退出`；`tasklist` 无残留 LiveWallpaper / mpv，桌面恢复 |
+| 多屏 | ⏸ 暂缓 | 本机单屏；VideoPlayer 按 displayIndex 每屏一个 mpv，未实测 |
+| 性能基线（同一 1080p H.264 10s 视频，3s 采样） | 📊 记录 | WebView2 `<video>`：总 working set 721MB（主进程 179MB + WebView2 子进程）、CPU 16.4% 单核（1.02% 全 16 核）、GPU 30.0%（3D 23.6% + VideoDecode 6.4%）；mpv：总 working set 404MB（主进程 127MB + mpv 277MB）、CPU 7.3% 单核（0.46% 全 16 核）、GPU 16.0%（Copy 8.9% + VideoDecode 3.9% + 3D 3.2%）。结论：**`type: video` 默认走 mpv**（内存约 -44%、CPU 约 -55%、GPU 约 -47%，硬解均生效）；`type: web` 保留 WebView2（HTML/JS/交互生态），默认 demo-video 仍为 `type: web` 以兼容 JS 协议 v1 演示 |
+
 ---
 
 ## 5. 已知问题 / 待验证清单
@@ -232,11 +291,13 @@ LiveWallpaper\                   ← 仓库根目录
 - 双显卡（核显 + 独显）适配器选择与功耗未处理，目前用默认适配器。
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
-- WebView2 内存占用偏高（1080p 视频基线约 744MB、GPU 约 19%）；后续按需优化：暂停/隐藏 WebView2、限帧/降分辨率，或与 mpv 后端做占用对比。
-- JS 事件协议 v1 已实现基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JSON 解析为简化字符串提取。
-- **鼠标输入尚未转发**：宿主窗口位于 `SHELLDLL_DefView` 之下，鼠标消息被桌面 Shell 接收；WebView2 composition controller 也不会自动收到输入。页面中的 `pointermove`/`click`/按钮点击暂不响应（Canvas/CSS 自动动画不受影响）。后续需用 `ICoreWebView2CompositionController::SendMouseInput` + 全局光标轮询/低级鼠标钩子转发，并处理与桌面图标点击的冲突。
-- 壁纸路径覆盖仅支持命令行 `--wallpaper` / 环境变量 `LWP_WALLPAPER`，尚无设置界面/配置持久化；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
-- WebView2 `ProcessFailed` 目前只回退演示动画，不会自动重建控制器；windowed hosting 未测试；多屏/经典路径未实测。
+- WebView2 内存占用偏高：Step 1 同条件基线 721MB（主进程 179MB + WebView2 子进程）、GPU 30.0%；mpv 同条件 404MB、GPU 16.0%。因此 `type: video` 已默认走 mpv；`type: web` 后续可按需优化（暂停/隐藏 WebView2、限帧/降分辨率）。
+- JS 事件协议 v1 已实现 Web 壁纸基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JS 协议解析仍为简化字符串提取（壁纸包与 mpv IPC 已使用 `common/json`）。
+- **鼠标输入尚未转发（Step 2）**：宿主窗口位于 `SHELLDLL_DefView` 之下，鼠标消息被桌面 Shell 接收；WebView2 composition controller 也不会自动收到输入。页面中的 `pointermove`/`click`/按钮点击暂不响应（Canvas/CSS 自动动画不受影响）。后续需用 `ICoreWebView2CompositionController::SendMouseInput` + RawInput（`RIDEV_INPUTSINK`）/低级鼠标钩子转发，并处理与桌面图标点击的冲突；`Player::OnInput` 已预留。
+- 壁纸入口现支持壁纸包（`wallpaper.json`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；尚无设置界面与配置持久化。`permissions` 目前只解析/校验（默认全部拒绝），尚未实际授权任何能力（Step 2/4）；`properties` 只校验类型（Step 3）；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
+- WebView2 `ProcessFailed` 与 mpv 异常退出/播放错误目前都只回退演示动画，不会自动重建控制器或重启 mpv；windowed hosting 未测试；多屏（每屏一个 WebView2 控制器 / 一个 mpv 进程）/经典路径未实测。
+- mpv 相关：只支持 `arguments` 的 `loop`/`muted`/`hwdec`/`mpvArgs`；除 H.264 外的编码（HEVC/AV1 等）与硬件解码组合未实测；`shinchiro` 构建通常为 GPL 许可，闭源分发前需评估或自建 LGPL 构建；`fetch_mpv.ps1` 需联网访问 GitHub（解压依赖 Windows 11 自带 `tar.exe` 或 7z）。
+- 本机用 `taskkill /F /IM explorer.exe` 时 Explorer 未自动拉起（手动启动后壁纸正常重建）；`Ctrl+Alt+Q` 仍被外部程序占用（`RegisterHotKey` 返回 1409），`Ctrl+Alt+R/P` 注册成功，热键逻辑同时用 `WM_HOTKEY` 注入验证。
 - 暂无配置/单实例/托盘/设置界面；已有模块化工程与日志。
 
 ---
@@ -256,9 +317,11 @@ LiveWallpaper\                   ← 仓库根目录
 
 目标：本地视频文件循环播放为桌面壁纸，低占用、能暂停、重启可恢复。
 
-> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**后续落地顺序已整理为独立交接报告：[docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)，按其中 Step 1~5 执行**（壁纸包 + Player 抽象 + mpv → InputRouter 鼠标 → AudioBus/SystemBus/协议 v2 → 键盘/麦克风权限 → 多进程与 UI）。libmpv 作为低占用/广编码后端保留，待与 WebView2 基线对比后决定默认后端。
+> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 2 InputRouter 鼠标 → Step 3 AudioBus/SystemBus/协议 v2 → Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
+>
+> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；自动暂停策略（全屏/电池/锁屏）与配置/规则 ⏳ 待 Step 3；多屏 ⏸ 本机硬件受限。
 
-- **视频播放选型**（MVP 已先落地 WebView2 + `<video>`；以下为后续优化/备选方向）：
+- **视频播放选型**（`type: web` 走 WebView2 + `<video>`；`type: video` 默认走 mpv 子进程；以下为演进方向）：
   1. **libmpv 子进程 + 自有窗口**（低占用/广编码优化后端）：独立进程，mpv 通过 `--wid=<hwnd>` 直接渲染到宿主窗口；IPC 用命名管道或 stdin/stdout JSON；关注参数 `hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`。注意 mpv 官方构建是 GPL，闭源分发需评估或自建 LGPL 构建。
   2. **Media Foundation + `ID3D11VideoProcessor`**（无外部依赖、许可干净）：硬解 → NV12→BGRA blit 到组合交换链后台缓冲（注意 flip-model 后备缓冲不能 `CopyResource`，要走视频处理器 blit）；编解码覆盖依赖系统，工作量大，作为备选。
   3. **WebView2 + HTML `<video>`（当前 MVP）**：HTML/JS 承载内容，视频走 Edge 硬解；优点是统一 Web/视频/交互模型，代价是内存偏高（见 4.8 基线）。
@@ -329,21 +392,24 @@ LiveWallpaper\                   ← 仓库根目录
 - **每显示器一个宿主窗口**（不用单窗口跨虚拟屏），便于不同 DPI / 分辨率 / 壁纸内容。
 - **多进程隔离**：核心服务 / UI / 播放器分开（Phase 1 落实）。
 - 注释和文档用中文，代码标识符用英文。
-- Demo 热键约定：`Ctrl+Alt+Q` 退出、`Ctrl+Alt+R` 重挂。
+- Demo 热键约定：`Ctrl+Alt+Q` 退出、`Ctrl+Alt+R` 重挂、`Ctrl+Alt+P` 暂停/恢复。
 - 公开仓库脱敏约定：不提交个人账号、私人邮箱、本机用户目录路径；提交作者使用 GitHub noreply 邮箱；`build/`、`.vs/` 与本机相关配置（`.vscode/c_cpp_properties.json`）不入库。
 - 构建：CMake + Ninja（单配置 Release），`build.bat` 为统一入口，产物 `build\bin\LiveWallpaper.exe`。
 - 日志：`common\log` 输出到 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，1 MiB 轮转），日志不入库。
-- Phase 1 内容运行时（MVP 决定）：同进程 WebView2 composition hosting（`ICoreWebView2CompositionController` + `put_RootVisualTarget` 挂到 `RenderHost` 创建的 overlay visual；`put_Bounds` 用显示器物理像素；WebView2 自带多进程，播放器拆进程留到后续）。
-- 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到 `assets\wallpapers\demo-video\`；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`。
-- JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键；后续扩展事件仍走同一通道。
-- WebView2 SDK（1.0.4402.50）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1` 和用户自行放置。
-- 自定义壁纸入口：MVP 采用命令行 `--wallpaper <文件或目录>` 或环境变量 `LWP_WALLPAPER`（命令行优先），后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
+- **壁纸包格式（Step 1 决定）**：目录 + `wallpaper.json`（version 1：`id`/`title`/`type`/`entry`/`thumbnail`/`requiredFiles`/`permissions`/`properties`/`arguments`）；`type` 决定播放器；入口与必需文件必须是包内相对路径；`permissions` 白名单默认全部拒绝；旧 `--wallpaper` 单 HTML/单视频/旧目录自动推断为临时包。
+- **播放器抽象（Step 1 决定）**：`Player` 接口（`Start/Attach/DetachAll/Shutdown/SetPaused/IsPaused/HasActiveContent/OnInput`）+ `PlayerRegistry` 按 `type` 创建（`web` → `WebPlayer`，`video` → `VideoPlayer`）；`App` 不再直接依赖具体播放器；`DisplayTarget` 统一传显示器/宿主窗口/overlay visual/DComp 设备。
+- **视频后端（Step 1 决定）**：`type: video` 默认走 mpv 子进程（`--wid=<宿主HWND>` + `vo=gpu`/`gpu-context=d3d11` + `hwdec` + `panscan=1.0` + `loop-file=inf` + IPC 命名管道异步 JSON）；`type: web` 仍走同进程 WebView2 composition hosting（`<video>` 可用）；性能基线 mpv 明显低于 WebView2（见 4.12），默认 `demo-video` 包为 `type: web` 保持协议 v1 演示兼容。
+- Phase 1 内容运行时：WebView2 同进程 composition hosting（`ICoreWebView2CompositionController` + `put_RootVisualTarget` 挂到 `RenderHost` 创建的 overlay visual；`put_Bounds` 用物理像素）；mpv 在宿主窗口内创建子窗口并渲染，播放器 active 时由 `RenderHost::SetDemoContentEnabled(false)` 清空演示 visual 内容以露出 mpv 画面。
+- 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到壁纸包根目录（默认 `assets\wallpapers\demo-video\`）；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`；mpv 用 `--panscan=1.0` 等价铺满裁切。
+- JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键（VideoPlayer 经 IPC 同步 `paused_`）；后续扩展事件仍走同一通道。宿主侧壁纸包与 mpv IPC 使用自研 `common\json` 解析器。
+- WebView2 SDK（1.0.4402.50）、mpv（`third_party\mpv`，当前 v0.42.0-269-gafd386480）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1`、`scripts\fetch_mpv.ps1` 与用户自行放置；mpv 运行时查找支持 `LWP_MPV` 覆盖。
+- 自定义壁纸入口：`--wallpaper <目录/wallpaper.json/单个HTML/单个视频>` 或 `LWP_WALLPAPER`（命令行优先），经 `WallpaperPackage` 校验后交给 `PlayerRegistry`；后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
 
 ---
 
 ## 9. 接手 checklist（下次会话/下一个接手人先做这些）
 
-1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层）、`src\players\web\web_player.cpp`（WebView2 composition hosting）、`src\core\app.cpp`（看门狗、事件恢复、WebPlayer 挂载与兜底）；
-2. `cmd /c build.bat` 构建 → 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
-3. 下一步优先级（Phase 1 收尾）：扩展 JS 事件（cursor/time/音频/更多状态）、自动暂停策略（全屏/电池/锁屏）、视频路径配置与壁纸切换、性能优化（WebView2 基线 vs mpv），并补测多屏与系统事件；
-4. 阶段 A 已完成，Phase 1 视频播放 / JS 事件协议 v1 / 自定义 HTML 已跑通；后续严格按 `docs/PHASE1_PLAN.md` 的 Step 1~5 顺序推进（每步更新本文档验证记录、脱敏后 commit + push）。
+1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\core\wallpaper_package.{h,cpp}`（壁纸包校验）、`src\players\player.h`（Player 接口）、`src\players\web\web_player.cpp`（WebView2 composition hosting）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、播放器编排与兜底）；
+2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\...` 测试 web/video 包；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
+3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 2 InputRouter（鼠标交互转发：RawInput + `SendMouseInput` + 桌面图标冲突策略）**；随后 Step 3 AudioBus/SystemBus/PropertyStore/协议 v2 与自动暂停、Step 4 键盘/麦克风权限、Step 5 多进程与 UI；补测多屏与系统事件；
+4. 阶段 A、Phase 1 MVP 与 **Step 1** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。

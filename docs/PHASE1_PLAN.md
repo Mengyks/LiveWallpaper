@@ -2,6 +2,7 @@
 
 > 更新日期：2026-12-17
 > 基线提交：`8d6d663`（自定义 HTML 壁纸 + JS 事件协议 v1 已跑通）
+> Step 1 已完成（2026-12-17）：壁纸包 + Player 抽象 + mpv 视频播放器，验证记录与性能基线见 HANDOFF.md 4.11~4.12
 > 仓库：https://github.com/Mengyks/LiveWallpaper
 > 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
 
@@ -79,12 +80,18 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 
 **涉及**：`src/players/`、`src/core/app.cpp`、`assets/wallpapers/`、`CMakeLists.txt`、`README.md`、`HANDOFF.md`。
 
+**落地情况（2026-12-17 完成）**：
+- 1a：新增 `src/core/wallpaper_package.{h,cpp}`（`wallpaper.json` 解析/校验/权限/入口与路径安全）、`src/common/json.{h,cpp}`、`src/common/text.h`、`src/players/player.h`、`src/players/player_registry.{h,cpp}`；`WebPlayer` 实现 `Player` 接口；`App::StartPlayer` 走“解析壁纸包 → Registry → Start”，失败均有明确日志并回退演示动画；新增 `assets/wallpapers/demo-video/wallpaper.json`；兼容旧 `--wallpaper` 单 HTML/单视频/无清单目录。
+- 1b：新增 `src/players/video/video_player.{h,cpp}`（mpv 子进程 `--wid=<宿主HWND>`、`vo=gpu`+`gpu-context=d3d11`、`hwdec=auto-safe`、`loop-file=inf`、`panscan=1.0`、命名管道异步 JSON IPC 暂停/恢复、作业对象防残留）；`RenderHost::SetDemoContentEnabled` 在播放器生效时清空演示 visual，让 mpv 子窗口露出；`scripts/fetch_mpv.ps1` 下载 mpv 到 `third_party/mpv`（不入库），`build.bat`/CMake 自动集成。
+- 结果与决策：`type: video` 默认走 mpv；`type: web` 保留 WebView2（`<video>`）；默认 `demo-video` 包保持 `type: web`。同条件 1080p H.264 基线：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%。风险项“`--wid` 在 raised desktop 宿主窗口下”已实测可行（清空演示 visual 后子窗口正常显示在桌面图标下）。
+- manifest 说明：`requiredFiles` 为落地时补充的可选字段（默认包用于要求 `video.mp4`）；`arguments` 当前识别 `loop`/`muted`/`hwdec`/`mpvArgs`。
+
 **验收标准**
-- [ ] 默认 `demo-video` 包正常加载；`black-hole.html` 作为 web 包正常加载（通过 manifest 或 `--wallpaper` 指定目录/文件）。
-- [ ] `wallpaper.json` 缺失或校验失败时日志明确、回退演示动画，不崩溃。
-- [ ] `type: video` 的 MP4 包可通过 mpv 循环播放并支持暂停/恢复。
-- [ ] 强制重挂、Explorer 重启、退出清理、`--wallpaper` 自定义 HTML、无视频兜底全部回归通过。
-- [ ] Player 接口与 manifest 格式有中文注释和文档，便于新增第三种播放器。
+- [x] 默认 `demo-video` 包正常加载；`black-hole.html` 作为 web 包正常加载（通过 manifest 或 `--wallpaper` 指定目录/文件）。
+- [x] `wallpaper.json` 缺失或校验失败时日志明确、回退演示动画，不崩溃。
+- [x] `type: video` 的 MP4 包可通过 mpv 循环播放并支持暂停/恢复。
+- [x] 强制重挂、Explorer 重启、退出清理、`--wallpaper` 自定义 HTML、无视频兜底全部回归通过。
+- [x] Player 接口与 manifest 格式有中文注释和文档，便于新增第三种播放器。
 
 **风险/注意**：mpv 进程的窗口挂载与 DComp/WebView2 叠加关系要先做最小验证；若 `--wid` 在当前 raised desktop 宿主窗口下不可行，评估 libmpv render API 或独立交换链回传，避免破坏已有挂载层。
 

@@ -1,29 +1,32 @@
 // ============================================================================
-//  core/app 实现 —— 主服务（同进程 MVP 阶段）
+//  core/app 实现 —— 主服务（同进程阶段）
 //
 //  这个文件是整个程序的“总线”：它不关心具体 API 细节，只负责编排
 //  DesktopLayer（HWND/桌面挂载）、RenderHost（D3D/DComp 演示画面）、
-//  WebPlayer（WebView2 视频壁纸）三个模块，并处理定时器与系统事件。
+//  Player（WebView2 / mpv 等播放器，由 PlayerRegistry 按壁纸包类型创建）
+//  三个模块，并处理定时器与系统事件。
 //
 //  ---------------------------------------------------------------------------
 //  1. 窗口与线程模型
 //  ---------------------------------------------------------------------------
-//    - 整个程序只有主线程（UI 线程），没有自己开线程；
-//      D3D/DComp/WebView2 的异步回调都通过消息循环回到主线程执行。
+//    - 整个程序只有主线程（UI 线程）驱动界面；WebView2 的异步回调通过消息循环
+//      回到主线程执行；VideoPlayer 的 mpv IPC 有独立读取线程（只更新原子状态/写日志）。
 //    - 两类窗口：
 //        a) 控制窗口（LWPController）：隐藏的顶层窗口。
 //           负责收 TaskbarCreated 广播（只发给顶层窗口）、热键、定时器、
 //           WM_DISPLAYCHANGE、WM_POWERBROADCAST、WM_WTSSESSION_CHANGE。
 //        b) 宿主窗口（LWPHostWindow，由 DesktopLayer 创建）：
 //           每个显示器一个，WS_CHILD 挂在 Progman（或经典 WorkerW）下，
-//           画面上屏靠 RenderHost 的 DComp visual 树 + WebPlayer 的 WebView2。
+//           画面上屏靠 RenderHost 的 DComp visual 树 + Player 的内容
+//           （WebView2 挂 overlay visual；mpv 在宿主窗口内创建子窗口）。
 //
 //  ---------------------------------------------------------------------------
 //  2. 两个定时器
 //  ---------------------------------------------------------------------------
 //    - 16ms 渲染定时器（kTimerRender）：
-//        WebView2 页面未激活时调用 RenderHost::RenderFrame() 画演示动画；
-//        页面加载成功后 OnRenderTimer 直接 return，不再 Present 底层交换链（省电）。
+//        播放器内容未生效时调用 RenderHost::RenderFrame() 画演示动画；
+//        内容生效后隐藏演示 visual 并 return，不再 Present 底层交换链（省电）。
+//        内容失效（页面加载失败/mpv 退出）时恢复演示 visual 并继续画兜底动画。
 //    - 500ms 看门狗（kTimerWatchdog）：
 //        1) 图形设备没就绪 → 重试 RenderHost::Init()
 //        2) 设备丢失（Present 检测到）→ 重建图形设备并重新挂载
@@ -37,34 +40,47 @@
 //      DesktopLayer::Setup（探测桌面结构 + 创建宿主窗口并挂到 DefView 下方）
 //        → RenderHost::BindAll（给每个窗口建交换链 + 演示 visual，Commit）
 //        → 每个显示器：RenderHost::CreateOverlayVisual（叠加 visual）
-//          → WebPlayer::Attach（异步创建 WebView2 控制器，挂到 overlay 上）
+//          → Player::Attach（按 DisplayTarget 挂载：WebView2 建控制器 / mpv 起进程）
 //    卸载（反序）：
-//      WebPlayer::DetachAll（关闭 WebView2，断开 visual）
+//      Player::DetachAll（关闭 WebView2 控制器 / 结束 mpv 进程）
 //        → RenderHost::UnbindAll（释放 visual/交换链）
 //        → DesktopLayer::Teardown（销毁宿主窗口）
 //
 //  ---------------------------------------------------------------------------
-//  4. 兜底（失败时不弄坏桌面）
+//  4. 壁纸包与播放器选择（Step 1）
+//  ---------------------------------------------------------------------------
+//    - 入口路径优先级：--wallpaper <path> / --wallpaper=<path> > LWP_WALLPAPER >
+//      <exe目录>\assets\wallpapers\demo-video
+//    - WallpaperPackage 读取 wallpaper.json 并校验；旧用法（单 HTML/视频/无清单目录）
+//      自动推断为临时包。
+//    - PlayerRegistry 按包 type 创建播放器：web → WebPlayer，video → VideoPlayer。
+//    - 包缺失/校验失败/类型不支持/播放器启动失败：日志写明原因，回退演示动画。
+//
+//  ---------------------------------------------------------------------------
+//  5. 兜底（失败时不弄坏桌面）
 //  ---------------------------------------------------------------------------
 //    - 图形初始化失败：报错退出，不创建/触碰任何桌面窗口；
 //    - DesktopLayer::Setup / RenderHost::BindAll 失败：各自完整回滚，看门狗重试；
-//    - WebView2 不可用、页面加载失败、进程异常、视频文件缺失：
+//    - 播放器不可用、页面加载失败、mpv 启动失败/异常退出、视频缺失：
 //      保留/恢复 RenderHost 的清屏色演示动画；
-//    - WebView2 页面加载成功：跳过演示动画 Present，避免无谓占用；
-//    - 退出：销毁宿主窗口、关闭 WebView2、释放 COM 图形资源，桌面恢复原样。
+//    - 播放器内容生效：隐藏演示 visual 并跳过演示动画 Present，避免无谓占用；
+//    - 退出：销毁宿主窗口、关闭播放器、释放 COM 图形资源，桌面恢复原样。
 // ============================================================================
 
 #include "core/app.h"
 
 #include "common/log.h"
+#include "common/text.h"
+#include "core/wallpaper_package.h"
 #include "host/desktop_layer.h"
 #include "host/render_host.h"
-#include "players/web/web_player.h"
+#include "players/player.h"
+#include "players/player_registry.h"
 
-#include <shellapi.h>  // CommandLineToArgvW（解析 --wallpaper 参数）
 #include <wtsapi32.h>  // WTSRegisterSessionNotification / WM_WTSSESSION_CHANGE
 
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -107,47 +123,7 @@ std::string PathToUtf8(const std::filesystem::path& path)
     return out;
 }
 
-// 解析自定义壁纸路径：
-//   1) 命令行：--wallpaper <path> 或 --wallpaper=<path>
-//   2) 环境变量：LWP_WALLPAPER
-// path 可以是单个 HTML 文件（如 test_resource\black-hole.html），
-// 也可以是包含 index.html 的目录。返回空表示未指定（使用默认 demo-video 视频壁纸）。
-std::filesystem::path GetWallpaperOverride()
-{
-    int argc = 0;
-    PWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv)
-    {
-        std::filesystem::path result;
-        for (int i = 1; i < argc; ++i)
-        {
-            const std::wstring_view arg = argv[i];
-            if (arg == L"--wallpaper" && i + 1 < argc)
-            {
-                result = argv[++i];
-            }
-            else if (arg.rfind(L"--wallpaper=", 0) == 0)
-            {
-                result = std::wstring(arg.substr(12));
-            }
-        }
-        LocalFree(argv);
-        if (!result.empty())
-        {
-            return result;
-        }
-    }
-
-    wchar_t buf[32768];
-    const DWORD n = GetEnvironmentVariableW(L"LWP_WALLPAPER", buf, 32768);
-    if (n > 0 && n < 32768)
-    {
-        return std::filesystem::path(std::wstring(buf, n));
-    }
-    return {};
-}
-
-// 主服务对象：把挂载层、渲染宿主、WebView2 播放器串起来
+// 主服务对象：把挂载层、渲染宿主、播放器（WebView2 / mpv 等）串起来
 class App
 {
 public:
@@ -166,10 +142,10 @@ private:
     bool RegisterCtrlClass();
     bool CreateCtrlWindow();
     void OnCtrlDestroy(HWND hwnd);
-    void StartWebPlayer();
+    void StartPlayer();
 
-    bool RebuildDesktop();        // 卸载旧的 → 重新探测/挂载 → 绑定渲染与 WebView2
-    void TeardownDesktop();       // 反序卸载：WebPlayer → RenderHost → DesktopLayer
+    bool RebuildDesktop();        // 卸载旧的 → 重新探测/挂载 → 绑定渲染与播放器
+    void TeardownDesktop();       // 反序卸载：Player → RenderHost → DesktopLayer
     bool DesktopStillValid() const;
     void RecoverDesktop(std::string_view reason);  // 系统事件后的“检查并修复或重建”
     void OnHostWindowDestroyed(HWND hwnd);         // DesktopLayer 外部销毁回调
@@ -183,13 +159,12 @@ private:
     HWND ctrl_ = nullptr;            // 隐藏的顶层控制窗口
     host::DesktopLayer layer_;       // 桌面挂载层（HWND 树）
     host::RenderHost renderer_;      // D3D11/DComp 渲染宿主（演示动画 + visual 树）
-    players::WebPlayer webPlayer_;   // WebView2 播放器（同进程）
+    std::unique_ptr<players::Player> player_;  // 当前壁纸播放器（Registry 按包类型创建；空=仅演示动画）
     UINT taskbarCreatedMsg_ = 0;     // RegisterWindowMessage(L"TaskbarCreated") 的返回值
     bool sessionNotifyRegistered_ = false;  // WTS 会话通知是否注册成功
     bool graphicsReady_ = false;     // 图形设备当前是否可用
     bool graphicsRetryLogged_ = false;  // 图形设备重建失败只记一次日志
     bool attachFailLogged_ = false;  // “Shell 未就绪”类挂载失败只记一次日志
-    bool webPlayerEnabled_ = false;  // 是否启用了 WebView2 视频壁纸（资源存在且 Start 成功）
 };
 
 // 构造时给 DesktopLayer 注入“外部销毁回调”：Explorer 重启等情况下宿主窗口被系统销毁，
@@ -205,7 +180,11 @@ App::~App()
 {
     // 兜底清理；正常退出路径在 Run() 末尾已经清理过，这里重复调用是幂等的
     TeardownDesktop();
-    webPlayer_.Shutdown();
+    if (player_)
+    {
+        player_->Shutdown();
+        player_.reset();
+    }
     layer_.Shutdown();
     renderer_.Shutdown();
 }
@@ -240,8 +219,8 @@ int App::Run()
         return 1;
     }
 
-    // ---- 第 3 步：视频壁纸播放器（WebView2 环境异步创建）----
-    StartWebPlayer();
+    // ---- 第 3 步：壁纸包解析 + 按类型创建播放器（WebView2 环境异步创建 / mpv 等）----
+    StartPlayer();
 
     // ---- 第 4 步：隐藏的控制窗口 ----
     if (!RegisterCtrlClass() || !CreateCtrlWindow())
@@ -307,10 +286,14 @@ int App::Run()
     }
 
     // ---- 第 10 步：退出清理（顺序很重要）----
-    // 先断 WebView2 → 再释放 DComp/交换链 → 最后销毁宿主窗口，避免悬空引用
+    // 先断播放器（WebView2 控制器 / mpv 进程）→ 再释放 DComp/交换链 → 最后销毁宿主窗口，避免悬空引用
     log::Info("开始退出：卸载壁纸并释放图形资源");
     TeardownDesktop();
-    webPlayer_.Shutdown();
+    if (player_)
+    {
+        player_->Shutdown();
+        player_.reset();
+    }
     layer_.Shutdown();
     renderer_.Shutdown();
     graphicsReady_ = false;
@@ -318,86 +301,77 @@ int App::Run()
     return 0;
 }
 
-// 解析并启动 WebView2 壁纸播放器：
-//   - 自定义壁纸：--wallpaper <html文件或目录> 或环境变量 LWP_WALLPAPER；
-//     文件 → 父目录映射为虚拟主机根、入口为该文件名；目录 → 入口为 index.html
-//   - 默认壁纸：<exe目录>\assets\wallpapers\demo-video\index.html + video.mp4
-// 找不到资源/启动失败时不启动 WebView2，保留 RenderHost 的清屏色演示动画作为兜底。
-void App::StartWebPlayer()
+// 解析壁纸包并创建对应播放器：
+//   1) 覆盖路径：--wallpaper <文件/目录/wallpaper.json> 或环境变量 LWP_WALLPAPER
+//   2) 默认路径：<exe目录>\assets\wallpapers\demo-video（含 wallpaper.json）
+//   3) LoadWallpaperPackage 读取/校验清单，失败直接写日志并回退演示动画
+//   4) PlayerRegistry 按 package.type 创建播放器（web → WebPlayer，video → VideoPlayer）
+// 任何一步失败都不创建播放器，保留 RenderHost 的清屏色演示动画作为兜底。
+void App::StartPlayer()
 {
-    const std::filesystem::path overridePath = GetWallpaperOverride();
-    std::filesystem::path assetDir;
-    std::wstring entryPage = L"index.html";
-    std::error_code ec;
-
+    const std::filesystem::path overridePath = core::GetWallpaperOverridePath();
+    std::filesystem::path packageInput;
+    const char* source = "默认壁纸包";
     if (!overridePath.empty())
     {
-        // 自定义 HTML 壁纸：转成绝对路径，兼容相对路径参数（相对当前工作目录）
-        const std::filesystem::path absolute = std::filesystem::absolute(overridePath, ec);
-        const std::filesystem::path target = ec ? overridePath : absolute;
-        ec.clear();
-
-        if (std::filesystem::is_regular_file(target, ec))
-        {
-            // 传的是单个 HTML 文件：映射它所在目录，入口为该文件名
-            assetDir = target.parent_path();
-            entryPage = target.filename().wstring();
-        }
-        else if (std::filesystem::is_directory(target, ec))
-        {
-            // 传的是目录：入口固定找 index.html
-            assetDir = target;
-            entryPage = L"index.html";
-        }
-        else
-        {
-            log::Warn("指定的壁纸路径不存在：{}（--wallpaper / LWP_WALLPAPER），使用演示动画兜底",
-                      PathToUtf8(target));
-            return;
-        }
-
-        ec.clear();
-        if (!std::filesystem::exists(assetDir / entryPage, ec))
-        {
-            log::Warn("壁纸入口文件不存在：{}，使用演示动画兜底",
-                      PathToUtf8(assetDir / entryPage));
-            return;
-        }
+        packageInput = overridePath;
+        source = "命令行/环境变量覆盖";
     }
     else
     {
-        // 默认视频壁纸：资源目录相对 exe 所在目录（copy_assets 会把仓库 assets\ 复制到 build\bin\assets\）
-        wchar_t modulePath[MAX_PATH];
-        const DWORD n = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-        if (n == 0 || n >= MAX_PATH)
+        packageInput = core::DefaultWallpaperPackageDir();
+        if (packageInput.empty())
         {
-            log::Warn("获取程序路径失败，跳过 WebView2 壁纸");
-            return;
-        }
-        assetDir = std::filesystem::path(modulePath).parent_path() / L"assets" /
-                   L"wallpapers" / L"demo-video";
-        ec.clear();
-        const bool hasHtml = std::filesystem::exists(assetDir / L"index.html", ec);
-        ec.clear();
-        const bool hasVideo = std::filesystem::exists(assetDir / L"video.mp4", ec);
-        if (!hasHtml || !hasVideo)
-        {
-            log::Warn("未找到视频壁纸资源（assets/wallpapers/demo-video/index.html 或 video.mp4），使用演示动画兜底");
+            log::Warn("无法确定默认壁纸包目录，使用演示动画兜底");
             return;
         }
     }
 
-    // Start 只发起异步环境创建；真正导航在 RebuildDesktop → Attach → OnControllerCreated 里发生
-    if (webPlayer_.Start(assetDir.wstring(), entryPage))
+    core::WallpaperPackage package;
+    std::string error;
+    if (!core::LoadWallpaperPackage(packageInput, package, error))
     {
-        webPlayerEnabled_ = true;
-        log::Info("WebView2 壁纸播放器启动中（同进程 composition hosting，目录：{}，入口：{}）",
-                  PathToUtf8(assetDir), PathToUtf8(std::filesystem::path(entryPage)));
+        log::Warn("壁纸包加载失败（{}）：{}，使用演示动画兜底", PathToUtf8(packageInput), error);
+        return;
     }
-    else
+
+    std::string permissionText = "无";
+    if (!package.permissions.empty())
     {
-        log::Warn("WebView2 壁纸播放器启动失败，使用演示动画兜底");
+        permissionText.clear();
+        for (const std::wstring& permission : package.permissions)
+        {
+            if (!permissionText.empty())
+            {
+                permissionText.push_back(',');
+            }
+            permissionText += text::WideToUtf8(permission);
+        }
     }
+    log::Info("壁纸包已加载（{}）：id={} title={} type={} entry={} root={} permissions=[{}]", source,
+              text::WideToUtf8(package.id), text::WideToUtf8(package.title),
+              text::WideToUtf8(package.type), text::WideToUtf8(package.entry),
+              PathToUtf8(package.root), permissionText);
+
+    std::unique_ptr<players::Player> player = players::PlayerRegistry::Create(package.type);
+    if (!player)
+    {
+        log::Warn("不支持的壁纸类型 \"{}\"（包：{}），使用演示动画兜底",
+                  text::WideToUtf8(package.type), text::WideToUtf8(package.id));
+        return;
+    }
+
+    // Start 只做同步准备（WebPlayer 发起异步环境创建；VideoPlayer 查找 mpv/校验路径）
+    if (!player->Start(package))
+    {
+        log::Warn("{} 播放器启动失败（包：{}），使用演示动画兜底",
+                  text::WideToUtf8(package.type), text::WideToUtf8(package.id));
+        return;
+    }
+
+    log::Info("{} 播放器启动中（包：{}，入口：{}）", text::WideToUtf8(package.type),
+              text::WideToUtf8(package.id), text::WideToUtf8(package.entry));
+    player_ = std::move(player);
 }
 
 bool App::RegisterCtrlClass()
@@ -458,15 +432,18 @@ void App::OnCtrlDestroy(HWND hwnd)
 
 bool App::DesktopStillValid() const
 {
-    // 图形设备 + 桌面挂载两者都有效才算健康；WebView2 状态不参与判定（失败只回退演示动画）
+    // 图形设备 + 桌面挂载两者都有效才算健康；播放器状态不参与判定（失败只回退演示动画）
     return graphicsReady_ && layer_.StillValid();
 }
 
 // 卸载当前所有壁纸窗口与绑定资源（重建前的第一步，或退出清理）。
-// 顺序：先关 WebView2（断开 visual），再释放 DComp/交换链，最后销毁宿主窗口。
+// 顺序：先卸载播放器内容（断开 visual / 结束 mpv），再释放 DComp/交换链，最后销毁宿主窗口。
 void App::TeardownDesktop()
 {
-    webPlayer_.DetachAll();
+    if (player_)
+    {
+        player_->DetachAll();
+    }
     renderer_.UnbindAll();
     layer_.Teardown();
 }
@@ -524,20 +501,25 @@ bool App::RebuildDesktop()
                   r.left, r.top);
     }
 
-    // 4) 在演示 visual 之上挂 WebView2 视频页面。
-    //    Attach 只是登记 + 发起异步控制器创建；即使这里后面失败，底层演示动画仍然可用。
-    if (webPlayerEnabled_)
+    // 4) 把播放器内容挂到每台显示器上（WebView2 挂 overlay visual；mpv 起子进程嵌宿主窗口）。
+    //    Attach 失败不致命：底层演示动画仍然可用，App 的 OnRenderTimer 会继续兜底。
+    if (player_)
     {
         for (size_t i = 0; i < monitors.size(); ++i)
         {
             IDCompositionVisual* overlay = renderer_.CreateOverlayVisual(i);
             if (!overlay)
             {
-                log::Warn("创建 WebView2 叠加 visual 失败：显示器 {}，保持演示动画", i);
-                continue;
+                // WebPlayer 需要 overlay；VideoPlayer 忽略它。为空时照样 Attach，由播放器自己判断
+                log::Warn("创建叠加 visual 失败：显示器 {}（WebView2 类型将保持演示动画）", i);
             }
-            webPlayer_.Attach(i, layer_.Windows()[i], monitors[i], overlay,
-                              renderer_.DCompDevice());
+            players::DisplayTarget target;
+            target.displayIndex = i;
+            target.hwnd = layer_.Windows()[i];
+            target.monitorRect = monitors[i];
+            target.overlayVisual = overlay;
+            target.dcomp = renderer_.DCompDevice();
+            player_->Attach(target);
         }
     }
     return true;
@@ -558,24 +540,41 @@ void App::RecoverDesktop(std::string_view reason)
 }
 
 // DesktopLayer 回调：宿主窗口被外部销毁（典型是 Explorer 重启导致 Progman 整棵子树销毁）。
-// 立即关闭 WebView2 控制器（否则它绑定的 overlay visual 会被释放）并释放该窗口的渲染槽位；
-// 随后看门狗检测到 DesktopStillValid()==false，会调用 RebuildDesktop() 完整重建。
+// 立即卸载播放器内容（关闭 WebView2 控制器 / 结束 mpv 子进程，否则它绑定的 overlay visual
+// 或子窗口会悬空）并释放该窗口的渲染槽位；随后看门狗检测到 DesktopStillValid()==false，
+// 会调用 RebuildDesktop() 完整重建。
 void App::OnHostWindowDestroyed(HWND hwnd)
 {
     log::Warn("宿主窗口被外部销毁（hwnd=0x{:X}），释放其渲染资源",
               reinterpret_cast<uintptr_t>(hwnd));
-    webPlayer_.DetachAll();
+    if (player_)
+    {
+        player_->DetachAll();
+    }
     renderer_.UnbindWindow(hwnd);
 }
 
-// 16ms 渲染定时器回调：只在 WebView2 页面尚未生效时画底层演示动画。
-// 视频页面加载成功后 WebView2 visual 盖满屏幕，继续 Present 底层交换链纯属浪费。
+// 16ms 渲染定时器回调：播放器内容尚未生效时画底层演示动画。
+// 播放器内容生效后隐藏演示 visual 并跳过 Present（省电）：
+//   - WebPlayer：overlay visual 盖住屏幕；
+//   - VideoPlayer：mpv 子窗口在宿主窗口内部，需要清空根 visual 的演示内容才能露出。
+// 播放器内容失效（页面加载失败 / mpv 退出或播放错误）时恢复演示 visual 并继续画兜底动画。
 void App::OnRenderTimer()
 {
-    // 视频页面已成功加载并覆盖显示时，不再 Present 底层演示动画，降低空闲占用
-    if (webPlayer_.HasActiveContent())
+    const bool contentActive = player_ && player_->HasActiveContent();
+    if (contentActive)
     {
+        if (renderer_.DemoContentEnabled())
+        {
+            renderer_.SetDemoContentEnabled(false);
+            log::Info("播放器内容已生效，隐藏演示动画 visual 并停止兜底渲染");
+        }
         return;
+    }
+    if (!renderer_.DemoContentEnabled())
+    {
+        renderer_.SetDemoContentEnabled(true);
+        log::Info("播放器内容不可用，恢复演示动画兜底");
     }
     renderer_.RenderFrame();
 }
@@ -691,10 +690,15 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         else if (wParam == kHotkeyTogglePause)
         {
-            // 暂停/恢复视频：状态经 JS 事件协议下发（WebPlayer::SetPaused → JS state 事件）
-            const bool paused = !app->webPlayer_.IsPaused();
+            // 暂停/恢复：统一走 Player::SetPaused（WebPlayer 下发 JS state 事件；VideoPlayer 用 IPC）
+            if (!app->player_)
+            {
+                log::Warn("收到暂停/恢复热键 Ctrl+Alt+P，但当前没有启用的播放器");
+                return 0;
+            }
+            const bool paused = !app->player_->IsPaused();
             log::Info("收到暂停/恢复热键 Ctrl+Alt+P → {}", paused ? "暂停" : "恢复");
-            app->webPlayer_.SetPaused(paused, "hotkey");
+            app->player_->SetPaused(paused, "hotkey");
         }
         return 0;
 

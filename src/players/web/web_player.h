@@ -63,10 +63,10 @@
 
 #pragma once
 
-#include <windows.h>
-#include <dcomp.h>
-#include <wrl/client.h>
+#include "players/player.h"
+
 #include <WebView2.h>
+#include <wrl/client.h>
 
 #include <cstddef>
 #include <memory>
@@ -76,42 +76,45 @@
 
 namespace lwp::players {
 
-// 同进程 WebView2 播放器：使用 composition hosting 把 HTML 内容挂进宿主窗口的 DComp visual 树。
-// 可加载任意本地 HTML 页面/目录（虚拟主机映射到 https://wallpaper.local/）；demo-video 只是其中一个例子。
+// 同进程 WebView2 播放器（Player 接口的 "web" 实现）：
+// 使用 composition hosting 把 HTML 内容挂进宿主窗口的 DComp visual 树。
+// 可加载任意本地 HTML 页面/目录（虚拟主机映射到 https://wallpaper.local/）；
+// 壁纸包根目录 = package.root，入口 = package.entry。
 // JS 事件协议 v1 见下方说明。
-class WebPlayer
+class WebPlayer final : public Player
 {
 public:
     WebPlayer() = default;
-    ~WebPlayer();  // 析构时 Shutdown
+    ~WebPlayer() override;  // 析构时 Shutdown
 
     WebPlayer(const WebPlayer&) = delete;
     WebPlayer& operator=(const WebPlayer&) = delete;
 
-    // 启动并异步创建 WebView2 环境。
-    //   assetDir  ：虚拟主机根目录（会被映射为 https://wallpaper.local/）
-    //   entryPage ：相对 assetDir 的入口 HTML 路径（默认 index.html）
-    // 返回 false 表示空目录或同步调用失败；异步失败会写日志并保持未就绪状态。
-    bool Start(const std::wstring& assetDir, const std::wstring& entryPage = L"index.html");
+    const wchar_t* Type() const override { return L"web"; }
+
+    // 启动并异步创建 WebView2 环境：
+    //   package.root  ：虚拟主机根目录（映射为 https://wallpaper.local/）
+    //   package.entry ：入口 HTML 相对路径（如 index.html）
+    // 返回 false 表示参数为空或同步调用失败；异步失败会写日志并保持未就绪状态。
+    bool Start(const core::WallpaperPackage& package) override;
 
     // 关闭所有控制器与 WebView2 环境（退出时调用；幂等）
-    void Shutdown();
+    void Shutdown() override;
 
-    // 为某台显示器创建 WebView2 控制器并挂到指定 DComp visual（异步完成）。
-    // rootVisual 必须来自同一个 dcomp 设备，且已在 visual 树中（RenderHost::CreateOverlayVisual）。
-    void Attach(std::size_t displayIndex, HWND hwnd, const RECT& monitorRect,
-                IDCompositionVisual* rootVisual, IDCompositionDevice* dcomp);
+    // 为某台显示器创建 WebView2 控制器并挂到 target.overlayVisual（异步完成）。
+    // overlayVisual 必须来自同一个 dcomp 设备，且已在 visual 树中（RenderHost::CreateOverlayVisual）。
+    void Attach(const DisplayTarget& target) override;
 
     // 卸载所有显示器的控制器（宿主窗口重建/销毁前调用；保留 WebView2 环境以便快速重绑）
-    void DetachAll();
+    void DetachAll() override;
 
-    // 至少一台显示器已成功加载页面（此时 App 会暂停底层演示动画的 Present）
-    bool HasActiveContent() const { return activeCount_ > 0; }
+    // 至少一台显示器已成功加载页面（此时 App 会暂停底层演示动画并隐藏演示 visual）
+    bool HasActiveContent() const override { return activeCount_ > 0; }
 
     // 设置暂停/恢复状态并向所有已就绪页面发送 state 事件（reason 只用于日志）。
     // 状态保存在 paused_ 中：之后新加载/重建的页面在 ready 时自动同步当前状态。
-    void SetPaused(bool paused, std::string_view reason = {});
-    bool IsPaused() const { return paused_; }
+    void SetPaused(bool paused, std::string_view reason = {}) override;
+    bool IsPaused() const override { return paused_; }
 
 private:
     // 每台显示器一条记录（生命周期与对应宿主窗口绑定）

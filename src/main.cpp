@@ -8,7 +8,8 @@
 //          → App::Run()                        [src/core/app.cpp]
 //              → RenderHost::Init()            D3D11 设备 + DXGI + DComp
 //              → DesktopLayer::Initialize()    注册宿主窗口类
-//              → WebPlayer::Start()            启动 WebView2 环境（异步）
+//              → App::StartPlayer()            解析壁纸包（wallpaper.json）→ PlayerRegistry
+//                                              按 type 创建 WebPlayer（WebView2）或 VideoPlayer（mpv）
 //              → 创建隐藏控制窗口、注册热键/定时器
 //              → RebuildDesktop()              探测桌面结构、创建宿主窗口、挂载画面
 //              → 消息循环（渲染定时器 16ms / 看门狗 500ms / 窗口消息）
@@ -16,9 +17,15 @@
 //
 //  模块划分：
 //    common/log               最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
+//    common/json              最小 JSON 解析器（wallpaper.json、mpv IPC）
+//    common/text              UTF-16 ↔ UTF-8 转换
+//    core/wallpaper_package   壁纸包加载与校验（wallpaper.json / 旧 --wallpaper 兼容）
 //    host/desktop_layer       桌面挂载层：HWND 树操作、z 序看门狗（窗口挂到图标层下方）
 //    host/render_host         DComp 渲染宿主：D3D11/DXGI/DComp、组合交换链、visual 树
-//    players/web/web_player   WebView2 composition hosting 播放器（同进程）
+//    players/player           Player 抽象接口（统一生命周期）
+//    players/player_registry  按壁纸包 type 创建播放器
+//    players/web/web_player   WebView2 composition hosting 播放器（type: web）
+//    players/video/video_player  mpv 子进程 + IPC 播放器（type: video）
 //    core/app                 主服务：控制窗口、消息分发、定时器、恢复逻辑
 //
 //  全局热键：

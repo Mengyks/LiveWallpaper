@@ -90,7 +90,16 @@ public:
     // 失败返回 nullptr。
     IDCompositionVisual* CreateOverlayVisual(size_t index);
 
-    // 渲染一帧演示动画（清屏色随时间流动）。WebView2 页面加载成功后 App 会跳过调用，
+    // 演示 visual 当前是否显示（内容 = 演示交换链）
+    bool DemoContentEnabled() const { return demoContentEnabled_; }
+
+    // 显示/隐藏演示 visual 的内容（SetContent(swapChain) / SetContent(nullptr) + Commit）。
+    // WebView2/mpv 等播放器内容生效后由 App 隐藏演示内容：WebView2 靠 overlay visual
+    // 盖住演示画面，而 mpv 是宿主窗口里的子 HWND，需要把演示内容清空它才能露出来。
+    // 隐藏只清空根 visual 的内容，不影响其子节点 overlayVisual。
+    void SetDemoContentEnabled(bool enabled);
+
+    // 渲染一帧演示动画（清屏色随时间流动）。播放器内容生效后 App 会跳过调用，
     // 失败/回退时继续调用它作为兜底画面。
     void RenderFrame();
 
@@ -127,6 +136,7 @@ private:
     Microsoft::WRL::ComPtr<IDCompositionDevice> dcomp_;   // 创建 visual/target 与 Commit
     std::vector<Slot> slots_;                             // 每台显示器一个槽位（下标与 monitors 对齐）
     bool deviceLost_ = false;                             // Present 检测到 DEVICE_REMOVED/RESET 后置 true
+    bool demoContentEnabled_ = true;                      // 演示 visual 是否显示内容（播放器生效时置 false）
 };
 
 }  // namespace lwp::host
