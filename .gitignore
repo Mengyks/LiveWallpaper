@@ -28,6 +28,9 @@ third_party/
 assets/wallpapers/**/*.mp4
 assets/wallpapers/**/*.webm
 
+# 本地测试资源
+/test_resource/
+
 # 系统与编辑器临时文件
 Thumbs.db
 Desktop.ini

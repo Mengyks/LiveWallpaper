@@ -77,7 +77,8 @@
 namespace lwp::players {
 
 // 同进程 WebView2 播放器：使用 composition hosting 把 HTML 内容挂进宿主窗口的 DComp visual 树。
-// MVP 阶段只负责加载本地 index.html + <video>，不包含 JS 事件协议。
+// 可加载任意本地 HTML 页面/目录（虚拟主机映射到 https://wallpaper.local/）；demo-video 只是其中一个例子。
+// JS 事件协议 v1 见下方说明。
 class WebPlayer
 {
 public:
@@ -87,9 +88,11 @@ public:
     WebPlayer(const WebPlayer&) = delete;
     WebPlayer& operator=(const WebPlayer&) = delete;
 
-    // 启动并异步创建 WebView2 环境；assetDir 为虚拟主机根目录（包含 index.html 与视频文件）。
-    // 返回 false 表示同步调用失败；异步失败会写日志并保持未就绪状态。
-    bool Start(const std::wstring& assetDir);
+    // 启动并异步创建 WebView2 环境。
+    //   assetDir  ：虚拟主机根目录（会被映射为 https://wallpaper.local/）
+    //   entryPage ：相对 assetDir 的入口 HTML 路径（默认 index.html）
+    // 返回 false 表示空目录或同步调用失败；异步失败会写日志并保持未就绪状态。
+    bool Start(const std::wstring& assetDir, const std::wstring& entryPage = L"index.html");
 
     // 关闭所有控制器与 WebView2 环境（退出时调用；幂等）
     void Shutdown();
@@ -154,6 +157,7 @@ private:
     bool envReady_ = false;      // 环境已就绪
     bool envFailed_ = false;     // 环境创建失败（保持演示动画兜底）
     std::wstring assetDir_;      // 本地壁纸资源目录（映射为 https://wallpaper.local/）
+    std::wstring entryPage_;     // 入口 HTML 相对路径（如 index.html）
     std::vector<std::unique_ptr<DisplayEntry>> entries_;  // 每台显示器一条
     std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
     bool paused_ = false;          // 当前暂停状态（跨页面重建保留，页面 ready 时同步）

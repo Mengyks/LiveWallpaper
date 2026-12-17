@@ -61,9 +61,11 @@
 #include "host/render_host.h"
 #include "players/web/web_player.h"
 
+#include <shellapi.h>  // CommandLineToArgvW（解析 --wallpaper 参数）
 #include <wtsapi32.h>  // WTSRegisterSessionNotification / WM_WTSSESSION_CHANGE
 
 #include <filesystem>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -84,6 +86,66 @@ constexpr UINT kHotkeyTogglePause = 3;  // Ctrl+Alt+P 暂停/恢复视频（验�
 
 constexpr UINT kRenderIntervalMs = 16;    // 约 60fps（+ Present 垂直同步节流）
 constexpr UINT kWatchdogIntervalMs = 500; // 每 0.5 秒检查一次
+
+// 宽路径转 UTF-8（只用于日志输出；中文路径在 UTF-8 日志文件里正常显示）
+std::string PathToUtf8(const std::filesystem::path& path)
+{
+    const std::wstring wide = path.wstring();
+    if (wide.empty())
+    {
+        return {};
+    }
+    const int size = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+    if (size <= 0)
+    {
+        return {};
+    }
+    std::string out(static_cast<size_t>(size), '\0');
+    WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), size, nullptr, nullptr);
+    return out;
+}
+
+// 解析自定义壁纸路径：
+//   1) 命令行：--wallpaper <path> 或 --wallpaper=<path>
+//   2) 环境变量：LWP_WALLPAPER
+// path 可以是单个 HTML 文件（如 test_resource\black-hole.html），
+// 也可以是包含 index.html 的目录。返回空表示未指定（使用默认 demo-video 视频壁纸）。
+std::filesystem::path GetWallpaperOverride()
+{
+    int argc = 0;
+    PWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (argv)
+    {
+        std::filesystem::path result;
+        for (int i = 1; i < argc; ++i)
+        {
+            const std::wstring_view arg = argv[i];
+            if (arg == L"--wallpaper" && i + 1 < argc)
+            {
+                result = argv[++i];
+            }
+            else if (arg.rfind(L"--wallpaper=", 0) == 0)
+            {
+                result = std::wstring(arg.substr(12));
+            }
+        }
+        LocalFree(argv);
+        if (!result.empty())
+        {
+            return result;
+        }
+    }
+
+    wchar_t buf[32768];
+    const DWORD n = GetEnvironmentVariableW(L"LWP_WALLPAPER", buf, 32768);
+    if (n > 0 && n < 32768)
+    {
+        return std::filesystem::path(std::wstring(buf, n));
+    }
+    return {};
+}
 
 // 主服务对象：把挂载层、渲染宿主、WebView2 播放器串起来
 class App
@@ -256,41 +318,85 @@ int App::Run()
     return 0;
 }
 
-// 检查本地的视频壁纸资源，存在则启动 WebView2 播放器。
-// 资源约定：<exe目录>\assets\wallpapers\demo-video\index.html + video.mp4
-// 缺任何一个都不启动 WebView2，保留 RenderHost 的清屏色演示动画作为兜底。
+// 解析并启动 WebView2 壁纸播放器：
+//   - 自定义壁纸：--wallpaper <html文件或目录> 或环境变量 LWP_WALLPAPER；
+//     文件 → 父目录映射为虚拟主机根、入口为该文件名；目录 → 入口为 index.html
+//   - 默认壁纸：<exe目录>\assets\wallpapers\demo-video\index.html + video.mp4
+// 找不到资源/启动失败时不启动 WebView2，保留 RenderHost 的清屏色演示动画作为兜底。
 void App::StartWebPlayer()
 {
-    wchar_t modulePath[MAX_PATH];
-    const DWORD n = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH)
-    {
-        log::Warn("获取程序路径失败，跳过 WebView2 视频壁纸");
-        return;
-    }
-
-    // 资源目录相对 exe 所在目录（CMake 的 copy_assets 会把仓库 assets\ 复制到 build\bin\assets\）
-    const std::filesystem::path dir =
-        std::filesystem::path(modulePath).parent_path() / L"assets" / L"wallpapers" / L"demo-video";
+    const std::filesystem::path overridePath = GetWallpaperOverride();
+    std::filesystem::path assetDir;
+    std::wstring entryPage = L"index.html";
     std::error_code ec;
-    const bool hasHtml = std::filesystem::exists(dir / L"index.html", ec);
-    ec.clear();
-    const bool hasVideo = std::filesystem::exists(dir / L"video.mp4", ec);
-    if (!hasHtml || !hasVideo)
-    {
-        log::Warn("未找到视频壁纸资源（assets/wallpapers/demo-video/index.html 或 video.mp4），使用演示动画兜底");
-        return;
-    }
 
-    // Start 只发起异步环境创建；真正绑定显示器在 RebuildDesktop 里的 WebPlayer::Attach
-    if (webPlayer_.Start(dir.wstring()))
+    if (!overridePath.empty())
     {
-        webPlayerEnabled_ = true;
-        log::Info("WebView2 视频播放器启动中（同进程 composition hosting）");
+        // 自定义 HTML 壁纸：转成绝对路径，兼容相对路径参数（相对当前工作目录）
+        const std::filesystem::path absolute = std::filesystem::absolute(overridePath, ec);
+        const std::filesystem::path target = ec ? overridePath : absolute;
+        ec.clear();
+
+        if (std::filesystem::is_regular_file(target, ec))
+        {
+            // 传的是单个 HTML 文件：映射它所在目录，入口为该文件名
+            assetDir = target.parent_path();
+            entryPage = target.filename().wstring();
+        }
+        else if (std::filesystem::is_directory(target, ec))
+        {
+            // 传的是目录：入口固定找 index.html
+            assetDir = target;
+            entryPage = L"index.html";
+        }
+        else
+        {
+            log::Warn("指定的壁纸路径不存在：{}（--wallpaper / LWP_WALLPAPER），使用演示动画兜底",
+                      PathToUtf8(target));
+            return;
+        }
+
+        ec.clear();
+        if (!std::filesystem::exists(assetDir / entryPage, ec))
+        {
+            log::Warn("壁纸入口文件不存在：{}，使用演示动画兜底",
+                      PathToUtf8(assetDir / entryPage));
+            return;
+        }
     }
     else
     {
-        log::Warn("WebView2 视频播放器启动失败，使用演示动画兜底");
+        // 默认视频壁纸：资源目录相对 exe 所在目录（copy_assets 会把仓库 assets\ 复制到 build\bin\assets\）
+        wchar_t modulePath[MAX_PATH];
+        const DWORD n = GetModuleFileNameW(nullptr, modulePath, MAX_PATH);
+        if (n == 0 || n >= MAX_PATH)
+        {
+            log::Warn("获取程序路径失败，跳过 WebView2 壁纸");
+            return;
+        }
+        assetDir = std::filesystem::path(modulePath).parent_path() / L"assets" /
+                   L"wallpapers" / L"demo-video";
+        ec.clear();
+        const bool hasHtml = std::filesystem::exists(assetDir / L"index.html", ec);
+        ec.clear();
+        const bool hasVideo = std::filesystem::exists(assetDir / L"video.mp4", ec);
+        if (!hasHtml || !hasVideo)
+        {
+            log::Warn("未找到视频壁纸资源（assets/wallpapers/demo-video/index.html 或 video.mp4），使用演示动画兜底");
+            return;
+        }
+    }
+
+    // Start 只发起异步环境创建；真正导航在 RebuildDesktop → Attach → OnControllerCreated 里发生
+    if (webPlayer_.Start(assetDir.wstring(), entryPage))
+    {
+        webPlayerEnabled_ = true;
+        log::Info("WebView2 壁纸播放器启动中（同进程 composition hosting，目录：{}，入口：{}）",
+                  PathToUtf8(assetDir), PathToUtf8(std::filesystem::path(entryPage)));
+    }
+    else
+    {
+        log::Warn("WebView2 壁纸播放器启动失败，使用演示动画兜底");
     }
 }
 

@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A 已完成；Phase 1 MVP（WebView2 视频壁纸 + JS 事件协议 v1）已跑通** —— 同进程 WebView2 composition hosting 播放本地 MP4，演示动画作兜底；待补暂停策略/配置/性能优化
+> 当前阶段：**阶段 A 已完成；Phase 1 MVP（WebView2 视频壁纸 + JS 事件协议 v1 + 自定义 HTML 壁纸）已跑通** —— 同进程 WebView2 composition hosting 播放本地 MP4/任意 HTML 页面，演示动画作兜底；待补鼠标输入转发、暂停策略/配置/性能优化
 
 ---
 
@@ -208,6 +208,18 @@ LiveWallpaper\                   ← 仓库根目录
   - 重挂状态同步：暂停状态下触发 `Ctrl+Alt+R` 重建，新页面 `ready` 报告 `video.paused=true`，宿主立即下发 `state paused=true`，JS 回传 `state paused=true`，暂停状态保持。
   - 热键注册：本机本次运行 `Ctrl+Alt+R/P` 注册成功；`Ctrl+Alt+Q` 仍被外部程序占用（1409）。
 
+### 4.10 自定义 HTML 壁纸加载（2026-12-17 完成）
+
+- **实现**：
+  - `WebPlayer::Start(assetDir, entryPage = L"index.html")`：assetDir 映射为虚拟主机根；入口 HTML 相对路径可指定；导航 URL 对非 ASCII/特殊字符做 UTF-8 百分号编码（`EncodeUrlPath`）。
+  - `App::StartWebPlayer`：新增壁纸路径覆盖，优先级：命令行 `--wallpaper <path>` / `--wallpaper=<path>` > 环境变量 `LWP_WALLPAPER` > 默认 `assets\wallpapers\demo-video`。path 可为单个 HTML 文件（映射其父目录，入口为该文件名）或目录（入口为 `index.html`）；未指定时保持原默认视频壁纸逻辑（要求 index.html + video.mp4）。
+  - 自定义页面不要求包含 JS 事件桥：渲染与 `HasActiveContent()` 仅依赖 `NavigationCompleted` 成功；若页面自带 `chrome.webview` 桥则协议 v1 事件照常工作。
+  - `.gitignore` 新增 `/test_resource/`，用户本地测试页面不入库。
+- **验证记录**：
+  - 使用 `test_resource\black-hole.html`（自包含 Canvas 2D 动画页面）启动：日志 `WebView2 壁纸播放器启动中（目录：...\test_resource，入口：black-hole.html）` → `WebView2 发起导航：... url=https://wallpaper.local/black-hole.html` → `页面加载完成 isSuccess=true`。
+  - Win+D 截图确认：黑洞页面（Canvas 动画、文字/控制面板）在桌面图标下方完整显示。
+  - 该页面没有内置宿主事件桥，所以不会输出 `JS 事件 ready/state` 日志（正常）；页面的 `pointermove` 光斑与按钮 `click` 因无鼠标输入转发暂不响应（见第 5 节）。
+
 ---
 
 ## 5. 已知问题 / 待验证清单
@@ -220,7 +232,9 @@ LiveWallpaper\                   ← 仓库根目录
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
 - WebView2 内存占用偏高（1080p 视频基线约 744MB、GPU 约 19%）；后续按需优化：暂停/隐藏 WebView2、限帧/降分辨率，或与 mpv 后端做占用对比。
-- JS 事件协议 v1 已实现基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JSON 解析为简化字符串提取。视频路径仍固定为 `assets\wallpapers\demo-video\video.mp4`，无配置/切换。
+- JS 事件协议 v1 已实现基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JSON 解析为简化字符串提取。
+- **鼠标输入尚未转发**：宿主窗口位于 `SHELLDLL_DefView` 之下，鼠标消息被桌面 Shell 接收；WebView2 composition controller 也不会自动收到输入。页面中的 `pointermove`/`click`/按钮点击暂不响应（Canvas/CSS 自动动画不受影响）。后续需用 `ICoreWebView2CompositionController::SendMouseInput` + 全局光标轮询/低级鼠标钩子转发，并处理与桌面图标点击的冲突。
+- 壁纸路径覆盖仅支持命令行 `--wallpaper` / 环境变量 `LWP_WALLPAPER`，尚无设置界面/配置持久化；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
 - WebView2 `ProcessFailed` 目前只回退演示动画，不会自动重建控制器；windowed hosting 未测试；多屏/经典路径未实测。
 - 暂无配置/单实例/托盘/设置界面；已有模块化工程与日志。
 
@@ -322,6 +336,7 @@ LiveWallpaper\                   ← 仓库根目录
 - 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到 `assets\wallpapers\demo-video\`；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`。
 - JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键；后续扩展事件仍走同一通道。
 - WebView2 SDK（1.0.4402.50）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1` 和用户自行放置。
+- 自定义壁纸入口：MVP 采用命令行 `--wallpaper <文件或目录>` 或环境变量 `LWP_WALLPAPER`（命令行优先），后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
 
 ---
 

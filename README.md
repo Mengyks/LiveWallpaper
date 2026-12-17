@@ -30,6 +30,21 @@ cmd /c build.bat
 2. 运行 `build/bin/LiveWallpaper.exe`，**不要以管理员身份运行**。
 3. 缺少 `video.mp4` 或 WebView2 不可用时，程序回退到清屏色演示动画。
 
+### 自定义 HTML 壁纸（临时测试方式）
+
+也可以直接指定一个本地 HTML 文件或目录（覆盖默认视频壁纸）：
+
+```bat
+build\bin\LiveWallpaper.exe --wallpaper D:\path\to\wallpaper.html
+build\bin\LiveWallpaper.exe --wallpaper D:\path\to\wallpaper_dir
+```
+
+或设置环境变量 `LWP_WALLPAPER`（命令行优先）。传单个 HTML 文件时，将其所在目录映射到 `https://wallpaper.local/`、入口为该文件；传目录时入口为 `index.html`。
+
+说明：
+- 任意自包含 HTML/CSS/JS/Canvas 页面的动画都可以渲染到壁纸；目前**尚未做鼠标输入转发**（壁纸窗口位于桌面图标层下方，页面的 `pointermove` / `click` 等鼠标事件暂不会响应）。
+- 页面如需使用宿主事件协议（`ready/state/error`），需自行接入 `window.chrome.webview`（参考 `assets/wallpapers/demo-video/index.html`）；不接入也不影响页面渲染。
+
 | 热键 | 作用 |
 |---|---|
 | `Ctrl+Alt+Q` | 退出程序（销毁宿主窗口，桌面恢复原样） |

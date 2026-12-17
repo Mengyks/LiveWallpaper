@@ -25,6 +25,7 @@
 
 #include <wrl.h>
 
+#include <cstdio>
 #include <filesystem>
 #include <format>
 #include <string>
@@ -72,6 +73,32 @@ std::string WideToUtf8(std::wstring_view text)
     WideCharToMultiByte(
         CP_UTF8, 0, text.data(), static_cast<int>(text.size()), out.data(), size, nullptr, nullptr);
     return out;
+}
+
+// 把相对路径编码成 URL 路径（保留 '/' 和 RFC3986 unreserved 字符，其余按 UTF-8 字节 %XX 编码），
+// 例如 "black-hole.html" → "black-hole.html"，"我的 壁纸.html" → "%E6%88%91%E7%9A%84%20%E5%A3%81%E7%BA%B8.html"
+std::wstring EncodeUrlPath(const std::wstring& path)
+{
+    const std::string utf8 = WideToUtf8(path);
+    std::string out;
+    char hex[4];
+    for (const unsigned char c : utf8)
+    {
+        const bool unreserved =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '.' || c == '_' || c == '~' || c == '/';
+        if (unreserved)
+        {
+            out.push_back(static_cast<char>(c));
+        }
+        else
+        {
+            std::snprintf(hex, sizeof(hex), "%%%02X", c);
+            out += hex;
+        }
+    }
+    // 编码结果全是 ASCII，直接逐字节转成宽字符即可
+    return std::wstring(out.begin(), out.end());
 }
 
 // 从扁平 JSON 里提取字符串字段，例如 ExtractJsonStringField(json, "type")。
@@ -132,7 +159,7 @@ WebPlayer::~WebPlayer()
 
 // 启动：只创建一次 WebView2 环境（浏览器进程在这一步起来）。
 // 异步回调里拿到环境后，把先到达的 Attach 条目补发控制器创建。
-bool WebPlayer::Start(const std::wstring& assetDir)
+bool WebPlayer::Start(const std::wstring& assetDir, const std::wstring& entryPage)
 {
     if (envRequested_)
     {
@@ -143,6 +170,7 @@ bool WebPlayer::Start(const std::wstring& assetDir)
         return false;
     }
     assetDir_ = assetDir;
+    entryPage_ = entryPage.empty() ? L"index.html" : entryPage;
 
     const std::wstring userDataFolder = WebViewUserDataFolder();
 
@@ -198,6 +226,7 @@ void WebPlayer::Shutdown()
     envReady_ = false;
     envFailed_ = false;
     assetDir_.clear();
+    entryPage_.clear();
     paused_ = false;
 }
 
@@ -491,10 +520,11 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
               displayIndex, static_cast<unsigned>(navEvHr), static_cast<unsigned>(failEvHr),
               static_cast<unsigned>(msgEvHr));
 
-    // （9）开始导航到映射后的视频壁纸页面
-    const HRESULT navHr = entry->webview->Navigate(L"https://wallpaper.local/index.html");
-    log::Info("WebView2 发起导航：display={} hr=0x{:08X}", displayIndex,
-              static_cast<unsigned>(navHr));
+    // （9）开始导航到映射后的壁纸页面（entryPage_ 由调用方指定，如 index.html 或 black-hole.html）
+    const std::wstring url = L"https://wallpaper.local/" + EncodeUrlPath(entryPage_);
+    const HRESULT navHr = entry->webview->Navigate(url.c_str());
+    log::Info("WebView2 发起导航：display={} url={} hr=0x{:08X}", displayIndex,
+              WideToUtf8(url), static_cast<unsigned>(navHr));
 }
 
 // 处理 JS 发来的消息（协议 v1，详见 web_player.h 顶部说明）：
