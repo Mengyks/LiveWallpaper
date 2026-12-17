@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**Phase 0（桌面挂载 + DirectComposition 最小验证）已完成**
+> 当前阶段：**阶段 A（收口与加固）已完成** —— 模块化 + CMake + 最简日志 + 系统事件恢复；画面仍为演示动画，下一步 Phase 1 视频壁纸
 
 ---
 
@@ -21,7 +21,7 @@
 | 项目 | 值 |
 |---|---|
 | 系统 | Windows 11 26H2（24H2+ "raised desktop" 新结构） |
-| 显示器 | 开发机单屏 1280×800（多屏代码已写，但本机**无法实测**） |
+| 显示器 | 开发机单屏 2560×1600 物理像素（200% 缩放；多屏代码已写，本机**无法实测**） |
 | 显卡 | 双显卡（AMD 核显 + NVIDIA 独显），目前使用默认适配器 |
 | 编译器 | MSVC 14.44（VS 2022 Build Tools）+ Windows SDK 10.0.26100.0 |
 | 编辑器 | VS Code + C/C++ 扩展 + CMake Tools |
@@ -35,25 +35,35 @@
 ```
 LiveWallpaper\                   ← 仓库根目录
 ├─ HANDOFF.md                     ← 本文件
+├─ README.md                      ← 项目简介与构建说明
+├─ CMakeLists.txt                 ← CMake 构建定义（C++20，WIN32 可执行文件）
+├─ build.bat                      ← 构建脚本（vcvars + CMake/Ninja，Release）
 ├─ .gitignore                     ← 忽略构建产物与本机配置
-├─ build.bat                      ← 构建脚本（当前编译 Module2）
 ├─ .vscode\
 │   ├─ tasks.json                 ← Ctrl+Shift+B 调 build.bat
-│   ├─ launch.json                ← F5 用 cppvsdbg 调试 build\main.exe
-│   └─ c_cpp_properties.json      ← IntelliSense（MSVC + Windows SDK 头文件路径）
+│   └─ launch.json                ← F5 用 cppvsdbg 调试 build\bin\LiveWallpaper.exe
+├─ src\
+│   ├─ main.cpp                   ← 入口：DPI、COM、日志、调用 core::RunApp
+│   ├─ common\log.{h,cpp}         ← 最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
+│   ├─ core\app.{h,cpp}           ← 主服务：控制窗口、热键、定时器、看门狗、事件恢复
+│   ├─ host\desktop_layer.{h,cpp} ← 桌面挂载层：结构探测、宿主窗口、z 序看门狗
+│   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：D3D11/DXGI/DComp、交换链、visual
+│   ├─ players\ (空，Phase 1 起)  ← 视频(mpv) / Web(webview2) / 场景(自研 d3d11)
+│   └─ ui\ (空，后续阶段)         ← 设置界面
 ├─ Win32Study\
 │   ├─ Module1\main.cpp           ← 学习用：Win32 窗口 + D3D11 清屏动画（保留）
-│   └─ Module2\main.cpp           ← Phase 0 成果：DComp 窗口挂桌面 + 自恢复（当前 main）
-└─ build\                         ← 输出 main.exe / main.obj / main.pdb / main.ilk
+│   └─ Module2\main.cpp           ← Phase 0 单文件原版（已被 src 取代，保留作参考）
+└─ build\                         ← 构建目录（已忽略）；产物在 build\bin\LiveWallpaper.exe
 ```
 
 构建与运行：
 
-- VS Code 打开仓库根目录 → `Ctrl+Shift+B` 构建 → `F5` 或直接运行 `build\main.exe`；
-- 命令行：`cmd /c build.bat`（其中 vcvars64.bat 路径按本机 VS Build Tools 安装位置调整）；
-- 更换主源文件：改 `build.bat` 里的 `Win32Study\Module2\main.cpp`（库目前用源码内 `#pragma comment(lib, ...)` 自动链接；多文件后建议换 CMake）。
+- VS Code 打开仓库根目录 → `Ctrl+Shift+B` 构建（调 `build.bat`）→ `F5` 调试 `build\bin\LiveWallpaper.exe`；
+- 命令行：`cmd /c build.bat`（默认使用本机 VS Build Tools 路径，可用环境变量 `LWP_VS_DIR` 覆盖；CMake/Ninja 优先用 VS 自带版本）；
+- 构建系统：CMake（3.20+）+ Ninja，单配置 Release；新增源文件需加入 `CMakeLists.txt`；
+- 运行日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，超过 1 MiB 轮转为 `app.old.log`）。
 
-Module2 的全局热键：
+全局热键（由 `core\app.cpp` 注册）：
 
 | 热键 | 作用 |
 |---|---|
@@ -62,7 +72,7 @@ Module2 的全局热键：
 
 ---
 
-## 4. 已完成内容（Phase 0）
+## 4. 已完成内容
 
 ### 4.1 学习里程碑
 
@@ -108,18 +118,53 @@ Module2 的全局热键：
 
 测试结束后已清理测试进程与临时截图，Progman 下只剩 `DefView + WorkerW`，桌面恢复系统壁纸。
 
+### 4.5 阶段 A：收口与加固（已完成）
+
+- **模块化**：Module2 单文件拆为 `src\` 模块（见第 3 节）：
+  - `common\log`：线程安全的最简文件日志（UTF-8、毫秒时间戳、1 MiB 轮转）；
+  - `host\desktop_layer`：`DesktopLayer` 封装桌面结构探测、宿主窗口创建/挂载/回滚、z 序看门狗、有效性检查；宿主窗口被外部销毁（如 Explorer 重启）时回调通知上层；
+  - `host\render_host`：`RenderHost` 封装 D3D11/DXGI/DComp 设备初始化、每屏组合交换链与 visual 绑定、每帧渲染；`Present` 返回 `DXGI_ERROR_DEVICE_REMOVED/RESET` 时标记设备丢失；
+  - `core\app`：`App` 管理控制窗口、热键、渲染/看门狗定时器、桌面重建流程、会话/电源事件恢复与图形设备丢失重建；
+  - `main.cpp`：只做 DPI、COM、日志初始化并调用 `core::RunApp`。
+- **构建**：引入 CMake（C++20、`/W4`、`/utf-8`）+ Ninja；`build.bat` 自动调用 `vcvars64.bat` 并补上 VS 自带 CMake/Ninja 路径；产物 `build\bin\LiveWallpaper.exe`。
+- **日志**：关键路径均有 INFO/WARN/ERROR 记录（启动、挂载结果与显示器矩形、z 序修复、外部销毁、重建、设备丢失、退出）；重试类日志做了一次性节流，避免看门狗刷屏。
+- **启动自检/回退（失败不弄坏桌面）**：
+  - 图形初始化失败直接报错退出，不触碰桌面；
+  - `DesktopLayer::Setup` 任一显示器失败则 `Teardown` 完整回滚；`RenderHost::BindAll` 失败则回滚已创建资源并卸下窗口；
+  - 启动挂载失败（Shell 未就绪）不退出，看门狗每 500ms 重试；首次挂载后执行自检并写日志。
+- **系统事件恢复**：
+  - 原有：`TaskbarCreated`、`WM_DISPLAYCHANGE`、500ms 看门狗（有效性 + z 序）、`Ctrl+Alt+R`；
+  - 新增：`WM_POWERBROADCAST`（睡眠/休眠恢复）、`WM_WTSSESSION_CHANGE`（锁屏日志、解锁/控制台连接后检查并修复挂载）；`WTSRegisterSessionNotification` 失败仅告警；
+  - 图形设备丢失（`Present` 检测）→ 释放桌面挂载与设备 → 重建 D3D11/DComp 设备并重新挂载，失败时按看门狗节流重试。
+
+### 4.6 阶段 A 验证记录（2026-12-17，本机 26H2）
+
+| 验收项 | 结果 | 证据 |
+|---|---|---|
+| CMake + Ninja 构建 | ✅ 通过 | `build.bat` 生成 `build\bin\LiveWallpaper.exe`，`/W4` 无警告 |
+| 日志与启动自检 | ✅ 通过 | `app.log` 记录启动、图形初始化、挂载（1 台显示器 2560×1600、raised）、启动自检通过 |
+| 桌面挂载与 z 序 | ✅ 通过 | Progman 子窗口顺序 `SHELLDLL_DefView → LWPHostWindow → WorkerW`；宿主窗口 visible，ex 含 LAYERED/NOACTIVATE/TOOLWINDOW |
+| 图标下可见 + 动画 | ✅ 通过 | 切换桌面后 2560×1600 截图中心区域均值 1.5s 内 `58,70,255 → 10,229,144`；重建后再次采样 `5,221,156 → 146,227,9` |
+| 强制重挂 | ✅ 通过 | 向控制窗口投递 `WM_HOTKEY(id=2)` 后日志记录重建成功、z 序保持正确（本机 `RegisterHotKey` 返回 1409 热键被占用，见第 5 节） |
+| Explorer 重启恢复 | ✅ 通过 | 杀掉 explorer 后应用未退出；日志先“桌面挂载失败…持续重试”，约 1.3s 后在新 Progman 上重建成功；随后收到 `TaskbarCreated` 校验仍有效 |
+| 更换系统壁纸 | ✅ 通过 | `SPI_SETDESKWALLPAPER` 重设当前壁纸后 Shell 重建 WorkerW，看门狗记录“桌面 z 序异常”并自动重新插入到 DefView 下方，z 序恢复 |
+| 睡眠恢复/解锁/显示变化消息 | ✅ 逻辑通过（模拟） | 投递 `WM_POWERBROADCAST(0x12)`、`WM_WTSSESSION_CHANGE(0x8)`、`WM_DISPLAYCHANGE` 分别触发检查/重建日志；真实锁屏解锁、睡眠唤醒、切分辨率未人工实测 |
+| 优雅退出 | ✅ 通过 | `WM_CLOSE` 后日志“开始退出/应用退出”，进程退出，Progman 下只剩 `SHELLDLL_DefView + WorkerW`，宿主窗口已销毁 |
+| 多屏 | ⏸ 暂缓 | 本机受硬件限制无法验收（按约定先跳过，代码保留每屏独立槽位） |
+| 经典路径（≤23H2） | ⚠️ 未实测 | 同 Phase 0 |
+
 ---
 
 ## 5. 已知问题 / 待验证清单
 
-- 多显示器（副屏负坐标、不同 DPI、外接屏热插拔）未实测。
-- 换系统壁纸（`SPI_SETDESKWALLPAPER` 会销毁 Shell 的 WorkerW）、锁屏/解锁、睡眠/唤醒、虚拟桌面切换、分辨率/缩放变化——逻辑已写，未逐项验收。
-- 关闭“显示桌面图标”时 Shell 行为未知（Lively 曾遇到挂载失败），需要实测。
+- 多显示器（副屏负坐标、不同 DPI、外接屏热插拔）未实测（本机硬件受限，暂缓）。
+- 换系统壁纸已实测通过看门狗修复；以下系统场景尚未人工实测：虚拟桌面切换、关闭“显示桌面图标”（Lively 曾遇到挂载失败）、分辨率/缩放变化、真实锁屏/解锁、真实睡眠/唤醒（仅通过消息注入验证了处理逻辑）。
+- 本机测试时 `Ctrl+Alt+Q/R` 的 `RegisterHotKey` 返回 1409（已被其他进程占用），热键逻辑通过 `WM_HOTKEY` 注入验证；需排查占用程序，或后续把热键做成可配置。
 - 交互壁纸的鼠标输入未做：壁纸在 DefView 之下默认收不到点击；鼠标视差可用光标位置轮询，点击类交互需要额外机制（低级钩子/透明命中层），放到二期。
-- 双显卡（780M + RTX 4060）适配器选择与功耗未处理，目前用默认适配器。
+- 双显卡（核显 + 独显）适配器选择与功耗未处理，目前用默认适配器。
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
-- 当前只是清屏颜色 demo，无真实内容；单文件工程，无日志/配置/单实例/托盘。
+- 当前只是清屏颜色 demo，无真实内容；已有模块化工程与日志，暂无配置/单实例/托盘。
 
 ---
 
@@ -127,20 +172,12 @@ Module2 的全局热键：
 
 ### 阶段 A：收口与加固（建议 1–2 天）
 
-- [ ] 接第二块显示器验证多屏（负坐标、不同 DPI、`WM_DISPLAYCHANGE` 热插拔是否重建正确）
-- [ ] 逐项验收系统事件：换壁纸、Win+D、虚拟桌面、锁屏/解锁、睡眠唤醒、分辨率变化、关闭桌面图标
+- [ ] 接第二块显示器验证多屏（负坐标、不同 DPI、`WM_DISPLAYCHANGE` 热插拔是否重建正确）——**本机硬件受限，暂缓**
+- [x] 逐项验收系统事件：换壁纸、Win+D、Explorer 重启已实测通过；睡眠恢复/解锁/显示变化已通过消息注入验证逻辑；虚拟桌面切换、关闭桌面图标、真实锁屏解锁/睡眠唤醒/分辨率变化待人工补测
 - [x] `git init` 并对齐 GitHub 远端 `Mengyks/LiveWallpaper`（公开仓库，已完成首次脱敏）
-- [ ] 把 Module2 的挂载逻辑抽成可复用模块（如 `src/host/desktop_layer.{h,cpp}`：Host 封装 + z 序看门狗 + 重挂），引入 CMake（或至少多文件构建）
-- [ ] 加最简日志 + 启动自检/回退（失败时不要弄坏桌面）
-- [ ] 确定目录结构，建议：
-  ```
-  src\
-    common\     日志、配置、IPC 协议
-    core\       主服务：托盘、自启动、显示器/壁纸管理、规则、看门狗
-    host\       桌面挂载层（从 Module2 提炼）+ DComp 渲染宿主
-    players\    video(mpv) / web(webview2) / scene(自研 d3d11)
-    ui\         设置界面
-  ```
+- [x] 把 Module2 的挂载逻辑抽成可复用模块（`src\host\desktop_layer.{h,cpp}` + `render_host.{h,cpp}`），引入 CMake + Ninja 多文件构建
+- [x] 加最简日志 + 启动自检/回退（失败时回滚，不破坏桌面）
+- [x] 确定目录结构（已按 `src\common|core|host|players|ui` 落地，见第 3 节）
 
 ### 阶段 B：Phase 1 — 视频壁纸 MVP（核心可用）
 
@@ -218,12 +255,14 @@ Module2 的全局热键：
 - 注释和文档用中文，代码标识符用英文。
 - Demo 热键约定：`Ctrl+Alt+Q` 退出、`Ctrl+Alt+R` 重挂。
 - 公开仓库脱敏约定：不提交个人账号、私人邮箱、本机用户目录路径；提交作者使用 GitHub noreply 邮箱；`build/`、`.vs/` 与本机相关配置（`.vscode/c_cpp_properties.json`）不入库。
+- 构建：CMake + Ninja（单配置 Release），`build.bat` 为统一入口，产物 `build\bin\LiveWallpaper.exe`。
+- 日志：`common\log` 输出到 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，1 MiB 轮转），日志不入库。
 
 ---
 
 ## 9. 接手 checklist（下次会话/下一个接手人先做这些）
 
-1. 读本文件 + `Win32Study\Module2\main.cpp` 顶部注释，重点看 `FindDesktopHost`、`AttachWindow`、`EnsureDesktopZOrder`、`CreateGraphicsForSlot`；
-2. `Ctrl+Shift+B` 编译、运行 `build\main.exe`，按 Win+D 看效果，按 `Ctrl+Alt+Q` 退出；
-3. 接第二块显示器（或改分辨率/缩放）做阶段 A 的多屏与系统事件验收；
-4. 先完成阶段 A 的代码收口（模块化 + CMake + 最简日志），再开始 Phase 1 的 libmpv 最小验证。
+1. 读本文件 + `src\host\desktop_layer.cpp`（`FindDesktopHost`、`AttachWindow`、`EnsureDesktopZOrder`）、`src\host\render_host.cpp`（`CreateSlot`、`RenderFrame`）、`src\core\app.cpp`（看门狗与事件恢复）；
+2. `cmd /c build.bat` 构建 → 运行 `build\bin\LiveWallpaper.exe`，Win+D 看效果，`Ctrl+Alt+Q` 退出；日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
+3. 有第二块显示器或条件时，补验多屏、锁屏/解锁、睡眠唤醒、虚拟桌面切换、分辨率/缩放、关闭桌面图标等系统事件；
+4. 阶段 A 已完成，下一步开始 Phase 1：先做 libmpv 最小验证（子进程 + `--wid` 挂到宿主窗口），再落地视频壁纸 MVP。
