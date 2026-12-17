@@ -22,6 +22,7 @@
 
 #pragma once
 
+#include "core/host_state.h"
 #include "core/wallpaper_package.h"
 
 #include <windows.h>
@@ -106,7 +107,8 @@ public:
     virtual void Shutdown() = 0;
 
     // 暂停/恢复。状态由播放器保存，重建/重挂后的新内容会自动同步当前暂停状态。
-    // reason 只用于日志（如 "hotkey"）。
+    // reason 为逗号分隔的暂停原因标识（Step 3 起由 PauseState 聚合，如 "user,fullscreen"；
+    // 未暂停时为空），用于日志与协议 v2 state.reasons。
     virtual void SetPaused(bool paused, std::string_view reason = {}) = 0;
     virtual bool IsPaused() const = 0;
 
@@ -120,6 +122,14 @@ public:
     // 宿主服务事件入口：Step 2 的 InputRouter 会把鼠标事件分发到这里。
     // 不需要输入的播放器保持默认空实现即可（mpv/scene 播放器可按需覆盖）。
     virtual void OnInput(const InputEvent&) {}
+
+    // ---- Step 3 宿主服务事件（默认空实现，不支持的服务可忽略）----
+    // 壁纸属性值（初始化与变更）：键 → JSON 值；WebPlayer 转成协议 v2 properties 事件
+    virtual void OnPropertiesChanged(const core::PropertyValues&) {}
+    // 系统音频频谱帧（128 段 0..1，约 30Hz）；仅拥有 system-audio 权限的 WebPlayer 投递
+    virtual void OnAudioFrame(const core::AudioFrame&) {}
+    // 系统状态快照（时间/电源/显示/会话/全屏，约 1Hz 或变化时）；WebPlayer 转成 system 事件
+    virtual void OnSystemState(const core::SystemState&) {}
 };
 
 }  // namespace lwp::players

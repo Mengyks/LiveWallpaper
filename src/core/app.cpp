@@ -58,7 +58,22 @@
 //    - 包缺失/校验失败/类型不支持/播放器启动失败：日志写明原因，回退演示动画。
 //
 //  ---------------------------------------------------------------------------
-//  5. 鼠标输入路由（Step 2）
+//  5. 宿主服务与协议 v2（Step 3）
+//  ---------------------------------------------------------------------------
+//    - SystemBus（host/system_bus）：时间/电源/显示/全屏/锁屏/远程桌面 → 自动暂停条件；
+//      看门狗每 500ms Poll()；锁屏/解锁来自 WM_WTSSESSION_CHANGE；显示变化来自
+//      WM_DISPLAYCHANGE；约 1Hz 或变化时把 SystemState 快照交给 Player::OnSystemState。
+//    - PauseState（core/pause_state）：暂停原因位掩码（user/fullscreen/battery/locked/remote），
+//      任一原因存在即暂停；App::ApplyPauseState 把聚合结果交给 Player::SetPaused
+//      （WebPlayer→协议 state 事件并停发音频；VideoPlayer→mpv IPC）并让 InputRouter 停转发。
+//    - AudioBus（host/audio_bus）：仅当壁纸包声明 system-audio 权限时启动独立采集线程
+//      （WASAPI loopback → 128 段频谱 ≈30Hz）；16ms 渲染定时器 TakeFrame() 取新帧
+//      交给 Player::OnAudioFrame（WebPlayer 校验权限/暂停/ready 后推 audio 事件）。
+//    - PropertyStore（core/property_store）：属性定义 → 当前值 → %APPDATA%\LiveWallpaper\
+//      settings.json；看门狗 PollExternalChanges() 检测手改文件并触发 properties 事件。
+//
+//  ---------------------------------------------------------------------------
+//  6. 鼠标输入路由（Step 2）
 //  ---------------------------------------------------------------------------
 //    - InputRouter 在控制窗口上注册 RawInput 鼠标（RIDEV_INPUTSINK）→ WM_INPUT；
 //    - 过滤：播放器存在且可交互（AcceptsInput）、未暂停、光标在桌面区域（根窗口
@@ -69,7 +84,7 @@
 //      Reset 清空状态；退出时 Stop 注销 RawInput。
 //
 //  ---------------------------------------------------------------------------
-//  6. 兜底（失败时不弄坏桌面）
+//  7. 兜底（失败时不弄坏桌面）
 //  ---------------------------------------------------------------------------
 //    - 图形初始化失败：报错退出，不创建/触碰任何桌面窗口；
 //    - DesktopLayer::Setup / RenderHost::BindAll 失败：各自完整回滚，看门狗重试；
@@ -83,10 +98,14 @@
 
 #include "common/log.h"
 #include "common/text.h"
+#include "core/pause_state.h"
+#include "core/property_store.h"
 #include "core/wallpaper_package.h"
+#include "host/audio_bus.h"
 #include "host/desktop_layer.h"
 #include "host/input_router.h"
 #include "host/render_host.h"
+#include "host/system_bus.h"
 #include "players/player.h"
 #include "players/player_registry.h"
 
@@ -168,12 +187,30 @@ private:
     void OnGraphicsLost();        // 图形设备丢失后的重建
     void LogGraphicsRetryFailure(HRESULT hr);  // 重试失败日志节流
 
+    // Step 3 宿主服务回调/辅助
+    void ApplyPauseState(std::string_view trigger);  // 把 PauseState 聚合结果应用到播放器/输入路由
+    void OnSystemCondition(core::PauseReason reason, bool active);  // SystemBus 自动暂停条件变化
+    void OnSystemState(const core::SystemState& state);             // SystemBus 状态快照（约 1Hz/变化）
+
     HINSTANCE instance_ = nullptr;   // 进程实例句柄
     HWND ctrl_ = nullptr;            // 隐藏的顶层控制窗口
     host::DesktopLayer layer_;       // 桌面挂载层（HWND 树）
     host::RenderHost renderer_;      // D3D11/DComp 渲染宿主（演示动画 + visual 树）
     std::unique_ptr<players::Player> player_;  // 当前壁纸播放器（Registry 按包类型创建；空=仅演示动画）
     host::InputRouter inputRouter_;  // 鼠标输入路由（RawInput → 过滤/换算 → Player::OnInput）
+
+    // Step 3 宿主服务
+    core::WallpaperPackage package_;  // 已加载的壁纸包（属性定义/权限；hasPackage_=true 有效）
+    bool hasPackage_ = false;
+    core::PauseState pauseState_;     // 暂停原因聚合（user/fullscreen/battery/locked/remote）
+    host::SystemBus systemBus_;       // 系统状态总线（时间/电源/显示/全屏/锁屏/远程）
+    host::AudioBus audioBus_;         // 系统音频频谱总线（WASAPI loopback，独立线程）
+    core::PropertyStore propertyStore_;  // 壁纸属性值存储（settings.json）
+    bool systemBusStarted_ = false;   // SystemBus 是否已启动
+    bool audioEnabled_ = false;       // AudioBus 是否已启动（壁纸声明 system-audio 权限）
+    bool lastAppliedPaused_ = false;  // 上次下发给播放器的聚合暂停状态（避免重复下发）
+    std::string lastAppliedReasons_;  // 上次下发给播放器的暂停原因
+
     UINT taskbarCreatedMsg_ = 0;     // RegisterWindowMessage(L"TaskbarCreated") 的返回值
     bool sessionNotifyRegistered_ = false;  // WTS 会话通知是否注册成功
     bool graphicsReady_ = false;     // 图形设备当前是否可用
@@ -194,6 +231,8 @@ App::~App()
 {
     // 兜底清理；正常退出路径在 Run() 末尾已经清理过，这里重复调用是幂等的
     inputRouter_.Stop();
+    systemBus_.Stop();
+    audioBus_.Stop();
     TeardownDesktop();
     if (player_)
     {
@@ -255,6 +294,27 @@ int App::Run()
     // 失败不致命：壁纸照常显示，只是没有鼠标交互（InputRouter 内部已写日志）
     inputRouter_.Start(ctrl_);
 
+    // ---- 第 4c 步：系统状态总线（自动暂停条件 + 协议 v2 system 数据源）----
+    // 立即采集一次：初始成立的条件（如电池供电/全屏前台）会触发暂停；之后 500ms Poll 一次
+    systemBus_.Start(
+        [this](core::PauseReason reason, bool active) { OnSystemCondition(reason, active); },
+        [this](const core::SystemState& state) { OnSystemState(state); });
+    systemBusStarted_ = true;
+
+    // ---- 第 4d 步：音频频谱总线（仅当壁纸包声明 system-audio 权限时启动）----
+    if (hasPackage_ && package_.HasPermission(L"system-audio"))
+    {
+        audioEnabled_ = audioBus_.Start();
+        if (!audioEnabled_)
+        {
+            log::Warn("AudioBus 启动失败，音频可视化不可用");
+        }
+    }
+    else
+    {
+        log::Info("当前壁纸未声明 system-audio 权限，不启动系统音频采集");
+    }
+
     // ---- 第 5 步：全局热键 ----
     // 本机可能被其他程序占用（RegisterHotKey 返回 1409），失败只记警告不致命
     if (!RegisterHotKey(ctrl_, kHotkeyQuit, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'))
@@ -305,10 +365,12 @@ int App::Run()
     }
 
     // ---- 第 10 步：退出清理（顺序很重要）----
-    // 先停输入捕获 → 再断播放器（WebView2 控制器 / mpv 进程）→ 释放 DComp/交换链 →
+    // 先停输入捕获/宿主服务线程 → 再断播放器（WebView2 控制器 / mpv 进程）→ 释放 DComp/交换链 →
     // 最后销毁宿主窗口，避免悬空引用
     log::Info("开始退出：卸载壁纸并释放图形资源");
     inputRouter_.Stop();
+    systemBus_.Stop();
+    audioBus_.Stop();
     TeardownDesktop();
     if (player_)
     {
@@ -330,6 +392,9 @@ int App::Run()
 // 任何一步失败都不创建播放器，保留 RenderHost 的清屏色演示动画作为兜底。
 void App::StartPlayer()
 {
+    package_ = core::WallpaperPackage{};
+    hasPackage_ = false;
+
     const std::filesystem::path overridePath = core::GetWallpaperOverridePath();
     std::filesystem::path packageInput;
     const char* source = "默认壁纸包";
@@ -355,6 +420,8 @@ void App::StartPlayer()
         log::Warn("壁纸包加载失败（{}）：{}，使用演示动画兜底", PathToUtf8(packageInput), error);
         return;
     }
+    package_ = package;
+    hasPackage_ = true;
 
     std::string permissionText = "无";
     if (!package.permissions.empty())
@@ -395,6 +462,65 @@ void App::StartPlayer()
     player_ = std::move(player);
     // 播放器创建后立即交给输入路由（Start 会在控制窗口创建后单独注册 RawInput）
     inputRouter_.SetPlayer(player_.get());
+
+    // 初始化属性存储（壁纸包 properties 定义 → 当前值 → %APPDATA%\LiveWallpaper\settings.json），
+    // 并把初始属性值交给播放器；页面 ready 时 WebPlayer 会自动补发 properties 事件。
+    std::string propertyError;
+    propertyStore_.Initialize(package_.id, package_.properties, &propertyError);
+    if (!propertyError.empty())
+    {
+        log::Warn("PropertyStore：{}", propertyError);
+    }
+    if (propertyStore_.HasDefinitions())
+    {
+        log::Info("壁纸属性已加载：{} 项（{}），持久化文件：{}",
+                  propertyStore_.Values().size(),
+                  core::PropertyStore::DescribeValues(propertyStore_.Values()),
+                  PathToUtf8(propertyStore_.SettingsPath()));
+        player_->OnPropertiesChanged(propertyStore_.Values());
+    }
+}
+
+// 把 PauseState 聚合结果应用到播放器与输入路由（原因变化但暂停状态不变时也同步 reasons）。
+// 统一入口：手动热键、全屏/电池/锁屏/远程桌面条件变化都走这里。
+void App::ApplyPauseState(std::string_view trigger)
+{
+    const bool paused = pauseState_.IsPaused();
+    const std::string reasons = pauseState_.ReasonsString();
+    if (paused == lastAppliedPaused_ && reasons == lastAppliedReasons_)
+    {
+        return;
+    }
+    lastAppliedPaused_ = paused;
+    lastAppliedReasons_ = reasons;
+    log::Info("暂停状态聚合（{}）：paused={} reasons=[{}]", trigger, paused, reasons);
+    if (player_)
+    {
+        // Player 保存暂停状态并同步内容：
+        //   WebPlayer → 协议 v2 state 事件（reasons 数组；暂停期间停发 audio 频谱）
+        //   VideoPlayer → 通过 IPC 暂停/恢复 mpv
+        player_->SetPaused(paused, reasons);
+    }
+    // 暂停后立即 Tick：InputRouter 不必等下一次鼠标事件就补发 LEAVE 并停止转发；恢复后不额外动作
+    inputRouter_.Tick();
+}
+
+// SystemBus 自动暂停条件变化：更新 PauseState 并重新应用聚合结果
+void App::OnSystemCondition(core::PauseReason reason, bool active)
+{
+    log::Info("系统暂停条件：{} {}", core::PauseState::ReasonName(reason),
+              active ? "生效" : "解除");
+    pauseState_.SetReason(reason, active);
+    ApplyPauseState("system");
+}
+
+// SystemBus 状态快照（约 1Hz 或变化时）→ 交给播放器（WebPlayer 推 system 事件）
+void App::OnSystemState(const core::SystemState& state)
+{
+    if (player_)
+    {
+        player_->OnSystemState(state);
+    }
 }
 
 bool App::RegisterCtrlClass()
@@ -593,6 +719,16 @@ void App::OnRenderTimer()
     // 输入路由节拍（每 16ms）：冲刷被限速暂存的鼠标移动、暂停时补发 LEAVE
     inputRouter_.Tick();
 
+    // 音频频谱：采集线程约 30Hz 发布新帧，这里取走并交给播放器（WebPlayer 按权限/暂停/ready 投递）
+    if (audioEnabled_ && player_)
+    {
+        core::AudioFrame frame;
+        if (audioBus_.TakeFrame(frame))
+        {
+            player_->OnAudioFrame(frame);
+        }
+    }
+
     const bool contentActive = player_ && player_->HasActiveContent();
     if (contentActive)
     {
@@ -647,6 +783,23 @@ void App::OnGraphicsLost()
 // 四件事按顺序判断：图形没就绪重试 → 设备丢失重建 → 挂载失效重建 → 否则检查 z 序。
 void App::OnWatchdogTimer()
 {
+    // 0) Step 3 宿主服务：
+    //    - SystemBus::Poll（500ms）：刷新电源/远程/全屏/时间；条件变化→PauseState；秒变化/变化→system 快照
+    //    - PropertyStore::PollExternalChanges：检测 settings.json 被外部手改并重新加载
+    if (systemBusStarted_)
+    {
+        systemBus_.Poll();
+    }
+    if (propertyStore_.HasDefinitions() && propertyStore_.PollExternalChanges())
+    {
+        log::Info("属性值已由 settings.json 外部修改更新：{}",
+                  core::PropertyStore::DescribeValues(propertyStore_.Values()));
+        if (player_)
+        {
+            player_->OnPropertiesChanged(propertyStore_.Values());
+        }
+    }
+
     // 1) 图形设备尚未就绪（例如上次 OnGraphicsLost 重建失败）：每次看门狗重试 Init
     if (!graphicsReady_)
     {
@@ -722,17 +875,17 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         }
         else if (wParam == kHotkeyTogglePause)
         {
-            // 暂停/恢复：统一走 Player::SetPaused（WebPlayer 下发 JS state 事件；VideoPlayer 用 IPC）
+            // 暂停/恢复（用户原因）：与全屏/电池/锁屏等自动原因统一聚合到 PauseState
             if (!app->player_)
             {
                 log::Warn("收到暂停/恢复热键 Ctrl+Alt+P，但当前没有启用的播放器");
                 return 0;
             }
-            const bool paused = !app->player_->IsPaused();
-            log::Info("收到暂停/恢复热键 Ctrl+Alt+P → {}", paused ? "暂停" : "恢复");
-            app->player_->SetPaused(paused, "hotkey");
-            // 暂停后立即 Tick：不必等下一次鼠标事件就向页面补发 LEAVE、停止转发
-            app->inputRouter_.Tick();
+            const bool userPaused = !app->pauseState_.Has(core::PauseReason::User);
+            app->pauseState_.SetReason(core::PauseReason::User, userPaused);
+            log::Info("收到暂停/恢复热键 Ctrl+Alt+P → 用户暂停={}（聚合暂停={}，原因=[{}]）",
+                      userPaused, app->pauseState_.IsPaused(), app->pauseState_.ReasonsString());
+            app->ApplyPauseState("hotkey");
         }
         return 0;
 
@@ -757,13 +910,22 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         // 分辨率/显示器拓扑变化：显示器矩形可能变了，直接按新布局重建
         log::Info("显示设置变化：{}x{}，重建壁纸", LOWORD(lParam), HIWORD(lParam));
         app->RebuildDesktop();
+        app->systemBus_.OnDisplayChanged();  // 刷新显示/DPI 信息并推送 system 快照
         return 0;
 
     case WM_POWERBROADCAST:
+        // 电源状态变化（插拔电源/电池电量）：立即刷新电源信息（自动暂停条件）
+        if (wParam == PBT_APMPOWERSTATUSCHANGE)
+        {
+            log::Info("电源状态变化");
+            app->systemBus_.Poll();
+            return TRUE;
+        }
         // 睡眠/休眠恢复：设备、Shell 结构都可能变化，走统一恢复入口检查
         if (wParam == PBT_APMRESUMEAUTOMATIC || wParam == PBT_APMRESUMESUSPEND)
         {
             log::Info("系统从睡眠/休眠恢复");
+            app->systemBus_.Poll();
             app->RecoverDesktop("系统唤醒");
         }
         return TRUE;  // 文档要求处理了电源广播返回 TRUE
@@ -773,10 +935,12 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         if (wParam == WTS_SESSION_LOCK)
         {
             log::Info("会话已锁定");
+            app->systemBus_.SetSessionLocked(true);  // 自动暂停原因 locked
         }
         else if (wParam == WTS_SESSION_UNLOCK)
         {
             log::Info("会话已解锁");
+            app->systemBus_.SetSessionLocked(false);  // 解除 locked 原因
             app->RecoverDesktop("会话解锁");
         }
         else if (wParam == WTS_CONSOLE_CONNECT)

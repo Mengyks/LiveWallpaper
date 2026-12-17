@@ -4,6 +4,7 @@
 > 基线提交：`8d6d663`（自定义 HTML 壁纸 + JS 事件协议 v1 已跑通）
 > Step 1 已完成（2026-12-17）：壁纸包 + Player 抽象 + mpv 视频播放器，验证记录与性能基线见 HANDOFF.md 4.11~4.12
 > Step 2 已完成（2026-12-17）：InputRouter 鼠标交互转发，验证记录见 HANDOFF.md 4.13~4.14
+> Step 3 已完成（2026-12-17）：AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停，验证记录见 HANDOFF.md 4.15~4.16
 > 仓库：https://github.com/Mengyks/LiveWallpaper
 > 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
 
@@ -146,12 +147,20 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
   - 带 `version`、命名空间与权限检查的消息格式（如 `state`/`properties`/`audio`/`system`/`media`/`pointer`/`key`）；宿主侧换正式 JSON 解析库（替代 v1 的简化字符串提取）。
   - 可选：增加 Wallpaper Engine（`wallpaperPropertyListener`、`wallpaperRegisterAudioListener`）与 Lively（`livelyAudioListener`、`livelyPropertyListener`）兼容适配脚本，方便复用现有壁纸（可后移到生态阶段）。
 
+**落地情况（2026-12-17 完成）**：
+- `core/pause_state.{h,cpp}`：暂停原因位掩码 `user/fullscreen/battery/locked/remote`，任一原因存在即暂停；`App::ApplyPauseState` 把聚合结果（paused + reasons）交给 `Player::SetPaused` 并让 `InputRouter` 停/恢复转发。`Ctrl+Alt+P` 改为切换 `user` 原因。
+- `host/system_bus.{h,cpp}`：主线程 500ms 轮询（无独立线程）：时间/UTC 偏移、电源/电池（`GetSystemPowerStatus`）、显示/DPI（主显示器物理像素 + `GetDpiForSystem`）、远程桌面（`SM_REMOTESESSION`）、全屏前台应用（窗口矩形覆盖整块显示器，排除 Shell/本进程）、会话锁屏（WTS）；`WM_POWERBROADCAST`/`WM_DISPLAYCHANGE`/WTS 即时刷新；约 1Hz 或变化时生成 `SystemState` → `Player::OnSystemState`。测试开关 `LWP_TEST_ON_BATTERY=1` 用于模拟电池供电验证聚合。
+- `host/audio_bus.{h,cpp}`：仅当包声明 `system-audio` 权限时启动独立线程（COM MTA）：默认输出设备 WASAPI loopback → 声道平均降混（float32/PCM16/24/32）→ 线性重采样 48kHz → 2048 点 Hann 窗 FFT → 128 个对数频段（20Hz–16kHz）dB 归一化 + 下降平滑（静音归 0）→ 5ms 轮询/30ms 发布（实测约 28–31 帧/秒）；默认设备切换/失效重建；无设备/静音输出全 0 帧；主线程 16ms `TakeFrame` → `Player::OnAudioFrame`（WebPlayer 仅在权限+未暂停+ready 时发 `audio`）。
+- `core/property_store.{h,cpp}` + `wallpaper_package` 扩展：`wallpaper.json properties` 支持 `slider/color/dropdown/checkbox/text/file` 并校验；值存 `%APPDATA%\LiveWallpaper\settings.json`（`{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`）；首次生成文件、手改每 500ms 检测热加载（解析失败不覆盖、告警一次）、`SetValue` 校验+原子写、保留其他壁纸/未知字段；`Player::OnPropertiesChanged` → WebPlayer `properties` 事件（ready 补发）。
+- 协议 v2（`common/json` 扩展序列化/修改/比较；删除 `ExtractJsonStringField`）：宿主发送 `version:2`、接收 1/2；`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`、`system{time,power,display,session,fullscreen}`；非法 JSON/非对象/缺 type/不支持版本/未知类型只告警不崩溃；`demo-video` 页升级到 v2（只处理 `state`）。`media`/`pointer`/`key` 预留，`system` 事件不按权限门控（仅非敏感系统信息），`audio` 要求 `system-audio`。
+- 验证摘要：测试页（`test_resource/step3-viz`，含 `system-audio` 与 6 种属性）收到约 28–31 帧/秒 128 段 `audio`（静音全 0；临时 10% 音量播放低幅测试音时 `max≈0.020–0.027` 波动，测后恢复静音/0 音量）；全屏窗口/`WM_WTSSESSION_CHANGE` 锁屏注入/手动热键/电池模拟（`LWP_TEST_ON_BATTERY=1`）暂停原因正确聚合且音频/输入同步停止恢复；手改 settings.json 实时更新并重启保持；非法消息只告警；重挂后 state/properties/system 重新同步。未实测：真实物理拔电/远程桌面/真实默认设备切换、多屏细粒度规则。详见 HANDOFF.md 4.15~4.16。
+
 **验收标准**
-- [ ] 一个简单音频可视化 HTML 能收到约 30Hz 的 128 段 `audio` 数据并随系统播放音乐变化；静音时为接近 0；采集线程不卡主线程。
-- [ ] 全屏应用/电池/锁屏/手动热键等暂停原因能正确聚合，壁纸与音乐可视化同步暂停/恢复。
-- [ ] 修改属性值后壁纸实时收到 `properties` 事件，重启后保持。
-- [ ] 协议 v2 使用正式 JSON 解析，未知消息/非法消息不会崩溃。
-- [ ] 更新 README/HANDOFF 的协议文档与事件说明。
+- [x] 一个简单音频可视化 HTML 能收到约 30Hz 的 128 段 `audio` 数据并随系统播放音乐变化；静音时为接近 0；采集线程不卡主线程（`test_resource/step3-viz`；帧率约 28–31 帧/秒；主线程 16ms 取帧）。
+- [x] 全屏应用/电池/锁屏/手动热键等暂停原因能正确聚合，壁纸与音乐可视化同步暂停/恢复（全屏窗口、WTS 消息注入、电池测试开关、热键叠加/取消均验证）。
+- [x] 修改属性值后壁纸实时收到 `properties` 事件，重启后保持（手改 `settings.json` 热更新 + 重启后 probe 值保持）。
+- [x] 协议 v2 使用正式 JSON 解析，未知消息/非法消息不会崩溃（`common/json` 完整解析；非法/未知消息只写 WARN）。
+- [x] 更新 README/HANDOFF 的协议文档与事件说明。
 
 ---
 

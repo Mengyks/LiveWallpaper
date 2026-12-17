@@ -2,7 +2,7 @@
 
 > 更新日期：2026-12-17
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 当前阶段：**阶段 A、Phase 1 MVP、Step 1 与 Step 2（InputRouter 鼠标交互转发）已完成** —— `wallpaper.json` 壁纸包 + `Player`/`PlayerRegistry`；`type: web` 走同进程 WebView2 composition hosting，`type: video` 走 mpv 子进程（`--wid` 嵌入、D3D11 硬解、JSON IPC）；`InputRouter` 用 RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 过滤（播放器可交互、未暂停、桌面区域、桌面图标跨进程命中测试）→ 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`，移动 16ms 限速；演示动画兜底。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 3（AudioBus/SystemBus/协议 v2/自动暂停）
+> 当前阶段：**阶段 A、Phase 1 MVP、Step 1、Step 2 与 Step 3（AudioBus/SystemBus/PropertyStore/协议 v2/自动暂停）已完成** —— 壁纸包 + `Player`/`PlayerRegistry`（WebView2 / mpv）；`InputRouter` 鼠标交互转发；`PauseState` 聚合 user/fullscreen/battery/locked/remote 暂停原因（任一即暂停）；`AudioBus` WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限）；`SystemBus` 时间/电源/显示/全屏/锁屏/远程状态；`PropertyStore` 属性持久化到 `%APPDATA%\LiveWallpaper\settings.json`（支持手改热更新）；JS 事件协议 v2（state/properties/audio/system，完整 JSON 解析）。下一步按 `docs/PHASE1_PLAN.md` 进入 Step 4（键盘/麦克风权限）
 
 ---
 
@@ -55,14 +55,19 @@ LiveWallpaper\                   ← 仓库根目录
 ├─ src\
 │   ├─ main.cpp                   ← 入口：DPI、COM、日志、调用 core::RunApp
 │   ├─ common\log.{h,cpp}         ← 最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
-│   ├─ common\json.{h,cpp}        ← 最小 JSON 解析器（wallpaper.json、mpv IPC 回复）
+│   ├─ common\json.{h,cpp}        ← JSON 解析 + 序列化 + Value 修改/比较（manifest、mpv IPC、协议 v2、settings.json）
 │   ├─ common\text.h              ← UTF-16 ↔ UTF-8 转换
-│   ├─ core\app.{h,cpp}           ← 主服务：控制窗口、热键、定时器、看门狗、事件恢复、播放器编排
-│   ├─ core\wallpaper_package.{h,cpp} ← 壁纸包（wallpaper.json）解析/校验/旧 --wallpaper 兼容
+│   ├─ core\app.{h,cpp}           ← 主服务：控制窗口、热键、定时器、看门狗、事件恢复、播放器/宿主服务编排
+│   ├─ core\wallpaper_package.{h,cpp} ← 壁纸包（wallpaper.json）解析/校验/旧 --wallpaper 兼容（含 properties 定义）
+│   ├─ core\host_state.h          ← 宿主服务共享类型（AudioFrame / PropertyValues / SystemState）
+│   ├─ core\pause_state.{h,cpp}   ← 暂停原因聚合（user/fullscreen/battery/locked/remote，任一原因即暂停）
+│   ├─ core\property_store.{h,cpp} ← 壁纸属性值存储（settings.json 持久化 / 外部修改检测 / SetValue）
 │   ├─ host\desktop_layer.{h,cpp} ← 桌面挂载层：结构探测、宿主窗口、z 序看门狗
 │   ├─ host\render_host.{h,cpp}   ← DComp 渲染宿主：设备、交换链、visual、叠加层、演示内容显隐
 │   ├─ host\input_router.{h,cpp}  ← 鼠标输入路由：RawInput 捕获、桌面/图标/暂停过滤、坐标换算、16ms 限速
-│   ├─ players\player.h           ← Player 抽象接口（Start/Attach/DetachAll/SetPaused/HasActiveContent）
+│   ├─ host\audio_bus.{h,cpp}     ← 系统音频频谱：WASAPI loopback → 降混/重采样/FFT → 128 段 ≈30Hz
+│   ├─ host\system_bus.{h,cpp}    ← 系统状态总线：时间/电源/显示/全屏/锁屏/远程 → 自动暂停 + system 快照
+│   ├─ players\player.h           ← Player 抽象接口（生命周期 + 输入/属性/音频/系统事件入口）
 │   ├─ players\player_registry.{h,cpp} ← 按包 type 创建播放器（web / video）
 │   ├─ players\web\web_player.{h,cpp} ← WebView2 composition hosting 播放器（type: web）
 │   ├─ players\video\video_player.{h,cpp} ← mpv 子进程 + JSON IPC 播放器（type: video）
@@ -185,7 +190,7 @@ LiveWallpaper\                   ← 仓库根目录
   - `src/players/web/web_player.{h,cpp}`：同进程 WebView2 播放器。异步创建环境（用户数据目录 `%LOCALAPPDATA%\LiveWallpaper\WebView2`），按 `displayIndex` 管理 composition controller；设置 RootVisualTarget + Commit + Bounds/Visible；通过 `SetVirtualHostNameToFolderMapping(L"wallpaper.local", 资源目录)` 加载 `https://wallpaper.local/index.html`；监听 `NavigationCompleted`（成功后置 active）与 `ProcessFailed`（回退演示动画）；支持 `DetachAll`/`Close` 以配合宿主重建与退出。
   - `RenderHost`：新增 `CreateOverlayVisual(index)`（在演示 visual 之上创建子 visual）与 `DCompDevice()`；演示交换链保留作为兜底。
   - `App`：启动时检查 `assets\wallpapers\demo-video\index.html` 与 `video.mp4` 均存在才启动 WebView2，否则保持演示动画；挂载后为每台显示器创建 overlay visual 并 `Attach`；重挂/Explorer 重启/退出时 `DetachAll` 并释放；页面加载成功且 active 时跳过底层演示动画的 Present，失败/进程异常时自动恢复演示动画。
-  - `assets\wallpapers\demo-video\index.html`：全屏 `<video autoplay loop muted playsinline>` + `object-fit: cover`；按当前阶段要求**未加入 JS 事件逻辑**。
+  - `assets\wallpapers\demo-video\index.html`：全屏 `<video autoplay loop muted playsinline>` + `object-fit: cover`；4.9 起已接入 JS 事件协议，4.15 起升级为协议 v2（只处理 `state`，忽略 `properties/audio/system`）。
   - `scripts\fetch_webview2.ps1` + `build.bat` 自动下载 WebView2 SDK；`third_party/` 与本地 `*.mp4` 已加入 `.gitignore`。
 - **视频素材**：本地测试使用 1080p H.264 样本（10s/1MB 水母）；用户实际壁纸视频放入 `assets\wallpapers\demo-video\video.mp4` 即可（不入库）。H.264 已验证，HEVC 等格式依赖系统/Edge 解码支持。
 
@@ -320,6 +325,52 @@ LiveWallpaper\                   ← 仓库根目录
 | 多屏坐标换算 | ⏸ 待实测 | 代码按显示器矩形 `PtInRect` + 局部坐标换算并注释（支持负坐标），本机单屏无法实测 |
 | 连续输入 CPU 占用 | 📊 未单独采样 | 设计：移动最多约 60Hz（16ms Tick 冲刷）、图标命中测试随冲刷限频、默认不逐事件写日志；实测多次移动/拖拽无卡顿、日志无刷屏（未记录 CPU% 数值） |
 
+### 4.15 Step 3：AudioBus + SystemBus + PropertyStore + 协议 v2 + 自动暂停（2026-12-17 完成）
+
+- **PauseState（`core/pause_state.{h,cpp}`）**：暂停原因位掩码 `User/Fullscreen/Battery/Locked/RemoteSession`，`ReasonsString()` 固定输出 `user,fullscreen,battery,locked,remote` 的子集；`App::ApplyPauseState(trigger)` 比较上次下发的 paused/reasons，变化时调用 `Player::SetPaused(paused, reasons)` 并 `inputRouter_.Tick()`（立即停止/恢复鼠标转发），日志 `暂停状态聚合（trigger）：paused=… reasons=[…]`。
+- **SystemBus（`host/system_bus.{h,cpp}`）**：主线程轮询，无独立线程（App 看门狗每 500ms `Poll()`）：
+  - 全屏检测：`GetForegroundWindow` 排除本进程/不可见/最小化/Shell 类（`Progman`、`WorkerW`、`SHELLDLL_DefView`、`Shell_TrayWnd`、`Shell_SecondaryTrayWnd`），要求窗口矩形覆盖所在显示器整块区域（±1px）→ `fullscreen` 条件；普通最大化窗口只覆盖工作区不触发。
+  - 电源：`GetSystemPowerStatus`（`ACLineStatus==0` → `battery` 条件；`BatteryFlag` → hasBattery/charging；`BatteryLifePercent`）；`WM_POWERBROADCAST(PBT_APMPOWERSTATUSCHANGE)` 立即 `Poll()`；测试开关 `LWP_TEST_ON_BATTERY=1` 模拟未接电源（仅验证聚合用）。
+  - 远程桌面：`GetSystemMetrics(SM_REMOTESESSION)`；锁屏：`WM_WTSSESSION_CHANGE` → `SetSessionLocked()`（更新 `locked` 条件并立即推快照）。
+  - 显示/时间：主显示器 `MonitorFromPoint + GetMonitorInfo` 物理像素、`GetDpiForSystem`、`GetSystemMetrics(SM_CMONITORS)`；`GetLocalTime` + `GetTimeZoneInformation` 得本地时间与 `utcOffsetMinutes`；本地秒变化或任何字段变化时回调 `onState` → `player_->OnSystemState`（约 1Hz）。
+  - 条件只在变化时回调 `onCondition` → App `OnSystemCondition` → `PauseState::SetReason` + `ApplyPauseState`。
+- **AudioBus（`host/audio_bus.{h,cpp}`）**：仅在壁纸包声明 `system-audio` 权限时由 App 启动；独立采集线程（COM MTA）：
+  - `IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole)` → `IAudioClient::Initialize(SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 200ms, mixFormat)` → `IAudioCaptureClient::GetBuffer` 轮询（5ms）；处理 `AUDCLNT_S_BUFFER_EMPTY`、`AUDCLNT_E_DEVICE_INVALIDATED`（重建）、`AUDCLNT_BUFFERFLAGS_SILENT`；每秒对比默认设备 ID，切换/失效重建；初始化失败每秒重试并持续发布全 0 帧；空闲无数据按 50ms 补零让频谱衰减到 0。
+  - 降混：支持 float32（含 WAVE_FORMAT_EXTENSIBLE）与 PCM16/24/32，各声道平均成单声道；线性重采样到 48kHz；2048 点环形缓冲；Hann 窗 + 基 2 FFT；128 个对数频段（20Hz–16kHz）；幅度归一化 `4|X|/N`；dB 映射 -60..0dB → [0,1]；下降平滑 0.65/帧、`<0.002` 归零（静音时接近 0）。发布节拍 30ms + 5ms 轮询，实测约 28–31 帧/秒。
+  - 发布：互斥保护最新 `AudioFrame` + 原子序号；App 16ms 渲染定时器 `TakeFrame()` 取新帧 → `Player::OnAudioFrame`；WebPlayer 仅在 `system-audio` 权限、未暂停、entry.ready 时 PostWebMessageAsJson 发送 `audio`，首次推送记一条日志（不逐帧写日志）。
+- **PropertyStore（`core/property_store.{h,cpp}`）**：
+  - `WallpaperPackage.properties` 解析并校验 6 种属性类型：`slider`（min<max、default 在范围、step≥0）、`color`（#RRGGBB）、`dropdown`（options 非空、值唯一、default 命中）、`checkbox`（bool，默认 false）、`text`/`file`（字符串，默认空）；非法定义导致壁纸包校验失败并回退演示动画。
+  - `PropertyStore::Initialize` 读取 `%APPDATA%\LiveWallpaper\settings.json`（结构 `{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`），缺失/损坏用默认值；当前值 = 已保存值经校验（非法回退默认并告警）或默认值；首次/缺失分区时写回生成文件（便于手改验证）。`SetValue(key, value)` 校验类型/范围后更新并原子保存（临时文件 + `MoveFileEx(REPLACE_EXISTING|WRITE_THROUGH)`），写回保留其他壁纸与未知字段。
+  - App 看门狗每 500ms `PollExternalChanges()`：比较文件 mtime/大小，变化则重读；写到一半解析失败不更新 stamp、下一轮重试且只告警一次；值变化时 App 调用 `player_->OnPropertiesChanged` → WebPlayer 向 ready 页面广播 `properties`。页面 ready 时也会补发最近一次属性值。
+- **协议 v2（`common/json` + `WebPlayer`）**：
+  - `common/json` 扩展 `Value::Set/Push/operator==` 与 `Serialize()`（紧凑 UTF-8 序列化、字符串转义、非有限数字输出 null）；删除 `ExtractJsonStringField`，`WebPlayer::OnWebMessage` 改用 `json::Parse` 并校验顶层对象、`type` 字符串、`version`（接受 1/2）；非法 JSON / 非对象 / 缺 type / 不支持版本 / 未知类型只写 WARN 并忽略，不崩溃。
+  - 宿主→JS：`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`（3 位小数）、`system{time,power,display,session,fullscreen}`；`ready` 后同步 state/properties/system，之后推 audio；`pauseReasons_`/`propertyValues_`/`lastSystemState_` 跨重挂保留。函数：`BuildStateJson/BuildPropertiesJson/BuildSystemJson`、`SendStateTo/SendPropertiesTo/SendSystemTo`、`OnPropertiesChanged/OnAudioFrame/OnSystemState`。
+  - JS→宿主：`ready`/`state`/`error` 兼容 v1/v2；`assets/wallpapers/demo-video/index.html` 升级到 `version: 2`（仅处理 `state`，其他事件忽略）。
+  - `Player` 接口新增 `AcceptsInput`（Step 2）及 `OnPropertiesChanged/OnAudioFrame/OnSystemState`（Step 3，默认空实现；`VideoPlayer` 忽略，靠 `SetPaused` 经 IPC 同步暂停）。
+- **App 集成**：`Run` 增加 4c `SystemBus::Start`（立即采集初始条件并推首帧）与 4d `AudioBus`（仅 `system-audio` 权限）；`StartPlayer` 存 `package_` 并初始化 `PropertyStore`、推初始属性；`OnRenderTimer` 取音频帧；`OnWatchdogTimer` Poll 系统总线 + 属性外部修改；`Ctrl+Alt+P` 改为切换 `PauseReason::User` 后走 `ApplyPauseState`；WTS 锁屏/解锁调用 `SystemBus::SetSessionLocked`；`WM_POWERBROADCAST`（电源状态变化/唤醒）与 `WM_DISPLAYCHANGE` 即时刷新；退出/析构 `Stop` 系统总线与音频采集线程。
+
+### 4.16 Step 3 验证记录（2026-12-17，本机 26H2，单屏 2560×1600@200%）
+
+| 验收项 | 结果 | 证据 |
+|---|---|---|
+| 属性定义解析与 settings.json 持久化 | ✅ 通过 | `test_resource/step3-viz`（6 种类型 gain/color/mode/showSystem/labelText/bgFile）加载日志 `壁纸属性已加载：6 项（bgFile="",color="#ff9933",gain=1,labelText="Step 3",mode="bars",showSystem=true）`；生成 `%APPDATA%\LiveWallpaper\settings.json` 含对应 `wallpapers.step3-viz.properties` |
+| 协议 v2 初始化同步（state/properties/system） | ✅ 通过 | 页面发 `{"version":2,"type":"ready"}` 后日志：`宿主事件：display=0 state paused=false reasons=[]`、`properties（{"values":{...}}）`、`开始接收 system 状态`、`开始推送 audio 频谱（128 段，约 30Hz）`；页面 probe 回传收到 state/properties/system |
+| 非法/未知 JS 消息不崩溃 | ✅ 通过 | 页面发送 `"not-an-object"`、`{"version":99,"type":"ready"}`、`{"version":2,"type":"unknown-probe-type"}`：日志分别 `顶层不是对象`、`不支持的协议版本`、`未知类型 "unknown-probe-type"` 的 WARN；随后 ready/音频/系统事件正常工作 |
+| 系统状态事件（1Hz） | ✅ 通过 | probe `system`：`time` 每秒递增、`tz=480`、`onAc=true`、`hasBattery=true`、`battery=100`、`display=[2560,1600,192]`、`locked=false`、`remote=false`、`fullscreen=false` |
+| 音频频谱约 30Hz + 128 段 | ✅ 通过 | 静音状态：`bands=128`、`frames` 稳定 28–31/秒、`max=0, mean=0`；播放测试音（系统输出静音时 loopback 抓到静音，故临时以 10% 音量解除静音播放低幅 WAV 后恢复静音/0 音量）：`max≈0.020–0.027` 随时间波动、`mean≈0.0001–0.0002`；停止并恢复静音后回到 `max=0, mean=0`；期间 UI/事件循环正常响应（主进程 3s 采样约 12% 单核 / 0.75% 全 16 核，含测试页 60fps Canvas） |
+| 属性热更新（手改 settings.json） | ✅ 通过 | 运行中手改 gain=1.6、color=#33ddff、mode=ring、labelText="Step 3 更新"：约 0.5s 后日志 `属性值已由 settings.json 外部修改更新：…` → `宿主事件：properties 已更新（6 项），通知 1 个就绪页面` → 页面 probe 收到新 values |
+| 属性重启保持 | ✅ 通过 | 关闭重启后首次 `properties` 事件/probe 值为 `gain=1.6, color=#33ddff, mode=ring, labelText="Step 3 更新"`（非默认值） |
+| 手动暂停/恢复（user） | ✅ 通过 | `Ctrl+Alt+P` 注入：`暂停状态聚合（hotkey）：paused=true reasons=[user]` → state paused=true reasons=[user]；暂停期间 probe `audio frames=0, bands=0, paused=true`；恢复后 state paused=false reasons=[]，音频 frames 27–32/秒 |
+| 全屏应用自动暂停 + 聚合 | ✅ 通过 | 显示覆盖整屏的无边框测试窗口：之后 `reasons` 包含 `fullscreen`（按热键叠加 `[user,fullscreen]`；再按热键取消 user 后仍 `[fullscreen]` 暂停，state/probe 同步）；关闭全屏窗口后 `paused=false reasons=[]`，音频恢复约 29 帧/秒 |
+| 会话锁屏自动暂停（消息注入） | ✅ 通过 | `WM_WTSSESSION_CHANGE(7)` → probe `locked=true, paused=true`、音频 frames=0（reasons 含 locked）；`WM_WTSSESSION_CHANGE(8)` → `locked=false, paused=false`、音频恢复 27–31 帧/秒，`RecoverDesktop` 校验挂载有效 |
+| 电池供电自动暂停（`LWP_TEST_ON_BATTERY=1` 模拟） | ✅ 通过 | 启动即 `paused=true`（reasons `[battery]`）、音频 frames=0；按 `Ctrl+Alt+P` → `[user,battery]`；再按 → 仍 `[battery]` 暂停（音频仍停）；真实物理拔电未测（本机可经 `WM_POWERBROADCAST` 即时刷新，代码路径已实现） |
+| 重挂后事件重新同步 | ✅ 通过 | `Ctrl+Alt+R` 重挂后新页面 `ready（v2）` → 依次重发 state（paused=false reasons=[]）、properties（持久化值）、system 首帧，随后重新 `开始推送 audio 频谱`、probe 音频 27–31 帧/秒 |
+| 默认 `demo-video` 页（v2）回归 | ✅ 通过 | 构建后页面发 `ready（v2）`，日志收到 v2 state（paused=false reasons=[]）；暂停热键 → state paused=true reasons=[user]（页面只处理 state） |
+| mpv 视频包回归 | ✅ 通过 | `test_resource\mpv-test` 运行中 `Ctrl+Alt+P` → `暂停状态聚合 paused=true reasons=[user]` → `VideoPlayer 暂停状态 paused=true（原因：user）` → `mpv 回传 pause=true` |
+| 默认音频设备切换/失效重建 | ⏸ 未实测（代码路径） | 每秒轮询默认设备 ID 变化与 `AUDCLNT_E_DEVICE_INVALIDATED` 均会重建采集（未在真实硬件上拔插/切换设备） |
+| 真实电池供电/远程桌面 | ⏸ 部分未实测 | 电池通过 `LWP_TEST_ON_BATTERY=1` 验证聚合；远程桌面 `SM_REMOTESESSION` 仅代码实现（本机非远程会话） |
+| 多屏 | ⏸ 暂缓 | 本机单屏；系统状态仅报告主显示器物理像素/DPI，多屏细粒度全屏规则未实现 |
+
 ---
 
 ## 5. 已知问题 / 待验证清单
@@ -331,9 +382,14 @@ LiveWallpaper\                   ← 仓库根目录
 - 只在 26H2 验证过；24H2 / 25H2 / 23H2 / Win10 未测。
 - 兼容性要持续观察：Windows 大版本更新后先用 Spy++ 或现有探测方式核对窗口树（Lively issue #2074 / FeatherWall 文档是可靠信息源）。
 - WebView2 内存占用偏高：Step 1 同条件基线 721MB（主进程 179MB + WebView2 子进程）、GPU 30.0%；mpv 同条件 404MB、GPU 16.0%。因此 `type: video` 已默认走 mpv；`type: web` 后续可按需优化（暂停/隐藏 WebView2、限帧/降分辨率）。
-- JS 事件协议 v1 已实现 Web 壁纸基础 `ready/state/error` 与暂停/恢复；尚未实现光标/time/音频等更多事件、自动暂停策略（全屏/电池/锁屏；当前靠 `Ctrl+Alt+P` 手动触发），宿主侧 JS 协议解析仍为简化字符串提取（壁纸包与 mpv IPC 已使用 `common/json`）。
+- JS 事件协议 v2（Step 3）：宿主发送 `version: 2`、接受 1/2；已实现 `state`（含 `reasons`）、`properties`、`audio`、`system`；`media`/`pointer`/`key` 命名空间仅预留未实现；`system` 事件默认发给所有 ready 页面（仅含时间/电源/显示/会话/全屏布尔，不含前台进程名等隐私信息）；页面必须发送 `ready` 才接收宿主事件；`audio` 受 `system-audio` 权限门控；宿主侧使用 `common/json` 完整解析/序列化（非法/未知消息只告警不崩溃）。
 - **鼠标交互（Step 2）限制**：坐标换算当前为 per-monitor 布局（每显示器一个宿主窗口/播放器条目），跨屏 span/duplicate 未实现，多屏本机未实测；桌面图标命中测试在无法访问 explorer 进程时退化为“不跳过图标”（告警一次）、`SendMessageTimeout` 超时时保守按图标处理（不转发）；`LWP_INPUT_OVER_ICONS=1` 为临时环境变量开关（设置界面待 Step 5），开启后图标区域会同时转发给壁纸与桌面图标；`pointer` 权限暂未按 manifest 门控（Step 4 权限模型）；`CursorChanged` 的 `SetCursor` 为尽力而为（桌面 Shell 拥有命中窗口），已确认收到事件但光标形状跟随未单独人工确认；mpv 视频壁纸不接收鼠标输入；连续移动下 CPU 未单独采样（16ms 限速 + 默认不逐事件写日志，日志无刷屏）。
-- 壁纸入口现支持壁纸包（`wallpaper.json`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；尚无设置界面与配置持久化。`permissions` 目前只解析/校验（默认全部拒绝），尚未实际授权任何能力（Step 4 统一权限模型；Step 2 鼠标转发暂未按 `pointer` 权限门控）；`properties` 只校验类型（Step 3）；自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
+- **Step 3 宿主服务限制**：
+  - AudioBus：系统默认输出设备静音/音量为 0 时 loopback 抓到的是静音（本机默认静音，测试时临时解除到 10% 音量播放低幅 WAV 后恢复）；独占模式音频不经过 loopback；频谱幅值随系统音量变化；默认设备切换/失效重建为代码路径，未做真实硬件拔插验证；无设备时持续输出全 0 帧；采集线程 CPU 未单独采样（测试时主进程约 12% 单核 / 0.75% 全 16 核，含测试页 60fps Canvas，事件循环响应正常）。
+  - SystemBus：全屏检测只看前台窗口且要求窗口矩形覆盖整块显示器（普通最大化窗口不暂停；后台置顶全屏/某一显示器全屏的细粒度规则未实现，任一前台全屏会暂停所有壁纸）；远程桌面未实测；真实电池供电未实测（通过 `LWP_TEST_ON_BATTERY=1` 测试开关模拟，真实插拔电源通过 `WM_POWERBROADCAST` 即时刷新）；真实锁屏未人工测试（通过 `WM_WTSSESSION_CHANGE` 消息注入验证）。
+  - PropertyStore：无设置 UI（手改 `settings.json` 每 500ms 检测热更新，或代码 `SetValue`）；手改文件写到一半/损坏时解析失败不覆盖、告警一次并重试；非法值回退默认值并告警；无属性定义的壁纸不读写 settings.json。
+  - 协议 v2：`media`/`pointer`/`key` 仅预留；`system` 事件不按权限门控（仅非敏感系统信息）；`audio` 要求 `system-audio`；页面需发送 `ready` 才接收事件；默认 `demo-video` 页只处理 `state`、忽略其他事件（属预期）。
+- 壁纸入口现支持壁纸包（`wallpaper.json`，含 `properties` 定义与 `requiredFiles`）与 `--wallpaper`（目录/`wallpaper.json`/单个 HTML/单个视频/旧目录）/ `LWP_WALLPAPER`；属性值持久化到 `%APPDATA%\LiveWallpaper\settings.json`（已实现），尚无设置界面。`permissions`：`system-audio` 已在 Step 3 生效（控制 audio 事件）；其余（`pointer`/`keyboard`/`microphone`/`network`）待 Step 4 统一权限模型（Step 2 鼠标转发暂未按 pointer 门控）。自定义 HTML 若要用宿主事件协议需页面自行接 `chrome.webview` 桥。
 - WebView2 `ProcessFailed` 与 mpv 异常退出/播放错误目前都只回退演示动画，不会自动重建控制器或重启 mpv；windowed hosting 未测试；多屏（每屏一个 WebView2 控制器 / 一个 mpv 进程）/经典路径未实测。
 - mpv 相关：只支持 `arguments` 的 `loop`/`muted`/`hwdec`/`mpvArgs`；除 H.264 外的编码（HEVC/AV1 等）与硬件解码组合未实测；`shinchiro` 构建通常为 GPL 许可，闭源分发前需评估或自建 LGPL 构建；`fetch_mpv.ps1` 需联网访问 GitHub（解压依赖 Windows 11 自带 `tar.exe` 或 7z）。
 - 本机用 `taskkill /F /IM explorer.exe` 时 Explorer 未自动拉起（手动启动后壁纸正常重建）；`Ctrl+Alt+Q` 仍被外部程序占用（`RegisterHotKey` 返回 1409），`Ctrl+Alt+R/P` 注册成功，热键逻辑同时用 `WM_HOTKEY` 注入验证。
@@ -356,9 +412,9 @@ LiveWallpaper\                   ← 仓库根目录
 
 目标：本地视频文件循环播放为桌面壁纸，低占用、能暂停、重启可恢复。
 
-> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议 v1 与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**Step 2 已完成（见 4.13~4.14）**：`InputRouter` 用 RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 过滤（可交互/未暂停/桌面区域/桌面图标默认跳过）→ 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`，移动 16ms 限速；`black-hole.html` 光斑/按钮/滑块、普通窗口屏蔽、图标策略、暂停门控、重挂与 Explorer 恢复均实测通过。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 3 AudioBus/SystemBus/协议 v2 → Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
+> 当前落地情况（2026-12-17）：MVP 先采用 **WebView2 + HTML `<video>`（同进程 composition hosting）**，已跑通本地 MP4、任意 HTML 页面、JS 事件协议与宿主重建恢复（见 4.7~4.10）。**Step 1 已完成（见 4.11~4.12）**：壁纸包 `wallpaper.json` + `Player`/`PlayerRegistry` 抽象 + mpv 子进程视频播放器；性能基线（1080p H.264：mpv 404MB/7.3% 单核/GPU 16.0% vs WebView2 721MB/16.4%/30.0%）后确定 `type: video` 默认走 mpv、`type: web` 保留 WebView2，默认 `demo-video` 包仍为 `type: web`。**Step 2 已完成（见 4.13~4.14）**：`InputRouter` 用 RawInput 全局捕获鼠标 → 过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`。**Step 3 已完成（见 4.15~4.16）**：`PauseState` 聚合 user/fullscreen/battery/locked/remote 暂停原因；`SystemBus`（时间/电源/显示/全屏/锁屏/远程）；`AudioBus`（WASAPI loopback → 128 段频谱 ≈30Hz，`system-audio` 权限）；`PropertyStore`（`wallpaper.json properties` → `%APPDATA%\LiveWallpaper\settings.json`，手改热更新）；JS 事件协议 v2（`state/properties/audio/system`，完整 JSON 解析）。**后续落地顺序见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)：Step 4 键盘/麦克风权限 → Step 5 多进程与 UI**。
 >
-> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；交互壁纸鼠标响应 ✅（Step 2，Web 壁纸）；自动暂停策略（全屏/电池/锁屏）与配置/规则 ⏳ 待 Step 3；键盘/麦克风 ⏳ 待 Step 4；多屏 ⏸ 本机硬件受限。
+> 原阶段 B 验收项对应状态：本地视频循环播放 ✅（web `<video>` 与 video mpv 双路径）；暂停/恢复 ✅（`Ctrl+Alt+P`，双后端）；重启/Explorer 恢复 ✅（含 mpv）；交互壁纸鼠标响应 ✅（Step 2，Web 壁纸）；自动暂停策略（全屏/电池/锁屏/远程/手动聚合）✅（Step 3）；音频可视化/属性/系统信息 ✅（Step 3，协议 v2）；配置/规则界面 ⏳ 待 Step 5；键盘/麦克风 ⏳ 待 Step 4；多屏 ⏸ 本机硬件受限。
 
 - **视频播放选型**（`type: web` 走 WebView2 + `<video>`；`type: video` 默认走 mpv 子进程；以下为演进方向）：
   1. **libmpv 子进程 + 自有窗口**（低占用/广编码优化后端）：独立进程，mpv 通过 `--wid=<hwnd>` 直接渲染到宿主窗口；IPC 用命名管道或 stdin/stdout JSON；关注参数 `hwdec=auto-safe`、`loop-file=inf`、`vo=gpu`。注意 mpv 官方构建是 GPL，闭源分发需评估或自建 LGPL 构建。
@@ -437,19 +493,20 @@ LiveWallpaper\                   ← 仓库根目录
 - 日志：`common\log` 输出到 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（UTF-8，1 MiB 轮转），日志不入库。
 - **壁纸包格式（Step 1 决定）**：目录 + `wallpaper.json`（version 1：`id`/`title`/`type`/`entry`/`thumbnail`/`requiredFiles`/`permissions`/`properties`/`arguments`）；`type` 决定播放器；入口与必需文件必须是包内相对路径；`permissions` 白名单默认全部拒绝；旧 `--wallpaper` 单 HTML/单视频/旧目录自动推断为临时包。
 - **播放器抽象（Step 1 决定）**：`Player` 接口（`Start/Attach/DetachAll/Shutdown/SetPaused/IsPaused/HasActiveContent/OnInput`）+ `PlayerRegistry` 按 `type` 创建（`web` → `WebPlayer`，`video` → `VideoPlayer`）；`App` 不再直接依赖具体播放器；`DisplayTarget` 统一传显示器/宿主窗口/overlay visual/DComp 设备。
-- **视频后端（Step 1 决定）**：`type: video` 默认走 mpv 子进程（`--wid=<宿主HWND>` + `vo=gpu`/`gpu-context=d3d11` + `hwdec` + `panscan=1.0` + `loop-file=inf` + IPC 命名管道异步 JSON）；`type: web` 仍走同进程 WebView2 composition hosting（`<video>` 可用）；性能基线 mpv 明显低于 WebView2（见 4.12），默认 `demo-video` 包为 `type: web` 保持协议 v1 演示兼容。
+- **视频后端（Step 1 决定）**：`type: video` 默认走 mpv 子进程（`--wid=<宿主HWND>` + `vo=gpu`/`gpu-context=d3d11` + `hwdec` + `panscan=1.0` + `loop-file=inf` + IPC 命名管道异步 JSON）；`type: web` 仍走同进程 WebView2 composition hosting（`<video>` 可用）；性能基线 mpv 明显低于 WebView2（见 4.12），默认 `demo-video` 包为 `type: web`（已升级协议 v2 演示兼容）。
 - Phase 1 内容运行时：WebView2 同进程 composition hosting（`ICoreWebView2CompositionController` + `put_RootVisualTarget` 挂到 `RenderHost` 创建的 overlay visual；`put_Bounds` 用物理像素）；mpv 在宿主窗口内创建子窗口并渲染，播放器 active 时由 `RenderHost::SetDemoContentEnabled(false)` 清空演示 visual 内容以露出 mpv 画面。
 - 壁纸页面通过虚拟主机 `https://wallpaper.local/` 映射到壁纸包根目录（默认 `assets\wallpapers\demo-video\`）；`<video>` 使用 `autoplay loop muted playsinline` + `object-fit: cover`；mpv 用 `--panscan=1.0` 等价铺满裁切。
-- JS 事件协议 v1：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON（`ready` / `state` / `error`）；宿主维护 `paused_` 并在页面 `ready` 时同步；`Ctrl+Alt+P` 为调试暂停/恢复热键（VideoPlayer 经 IPC 同步 `paused_`）；后续扩展事件仍走同一通道。宿主侧壁纸包与 mpv IPC 使用自研 `common\json` 解析器。
+- **JS 事件协议 v2（Step 3 决定）**：`chrome.webview.postMessage` ↔ `PostWebMessageAsJson` 双向 JSON；宿主发送 `version:2`、接收 `version:1/2`；宿主→JS 消息：`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`（3 位小数，约 30Hz）、`system{time,power,display,session,fullscreen}`（约 1Hz/变化）；JS→宿主：`ready`/`state`/`error`；页面 `ready` 后同步 state/properties/system，再推 audio；`media`/`pointer`/`key` 预留。宿主侧壁纸包、mpv IPC、协议 v2、settings.json 统一使用自研 `common\json`（解析 + 序列化；非法/未知消息只告警不崩溃）。
 - WebView2 SDK（1.0.4402.50）、mpv（`third_party\mpv`，当前 v0.42.0-269-gafd386480）与本地视频素材不入库，分别由 `scripts\fetch_webview2.ps1`、`scripts\fetch_mpv.ps1` 与用户自行放置；mpv 运行时查找支持 `LWP_MPV` 覆盖。
 - 自定义壁纸入口：`--wallpaper <目录/wallpaper.json/单个HTML/单个视频>` 或 `LWP_WALLPAPER`（命令行优先），经 `WallpaperPackage` 校验后交给 `PlayerRegistry`；后续接入设置界面/配置文件后替换；`test_resource/` 等本地测试资源不入库。
 - **鼠标输入（Step 2 决定）**：`host/input_router` 在隐藏控制窗口注册 RawInput（`RIDEV_INPUTSINK`，被动不拦截）；过滤 = 播放器可交互（`AcceptsInput`）+ 未暂停 + 显示器内 + `WindowFromPoint` 根窗口为 `Progman`/`WorkerW` + 非桌面图标（跨进程 `LVM_HITTEST`，默认跳过；`LWP_INPUT_OVER_ICONS=1` 为临时开关）；屏幕物理坐标 → 显示器局部物理像素；纯移动 16ms 限速并由 `Tick()` 下一拍重取 `GetCursorPos`（规避 WM_INPUT 瞬间位置滞后），按下/抬起/滚轮不节流不丢；`InputEvent` 增加 `displayIndex/mouseButtons/modifiers`；`WebPlayer::OnInput` 映射 WebView2 `SendMouseInput`（MOVE/LEFT/RIGHT/MIDDLE DOWN/UP/WHEEL/LEAVE，`virtualKeys` 含鼠标键与 Shift/Ctrl，无 Alt 位）；`CursorChanged` 尽力 `SetCursor`；调试 `LWP_INPUT_LOG=1`；`pointer` 权限门控留到 Step 4。
+- **自动暂停与宿主服务（Step 3 决定）**：`PauseState` 位掩码聚合 `user`/`fullscreen`/`battery`/`locked`/`remote`（任一即暂停，`ReasonsString` 固定顺序）；全屏规则 = 前台非 Shell/非本进程窗口矩形覆盖整块显示器；电池 = `ACLineStatus==0`；锁屏来自 WTS 消息；远程 = `SM_REMOTESESSION`；`LWP_TEST_ON_BATTERY=1` 仅作验证聚合的测试开关。`AudioBus` 仅在包声明 `system-audio` 时启动（WASAPI loopback，降混 48kHz 单声道，2048 点 FFT，128 段 20Hz–16kHz，dB 归一化 + 下降平滑，30ms 发布间隔/5ms 轮询约 30Hz，设备变化/失效重建，静音或无设备输出 0 帧）；`SystemBus` 主线程 500ms Poll + WTS/电源/显示消息即时刷新，约 1Hz/变化推 `system` 快照。`PropertyStore`：`wallpaper.json properties` 支持 `slider/color/dropdown/checkbox/text/file`，值存 `%APPDATA%\LiveWallpaper\settings.json`（`{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`），手改 500ms 热加载，原子写并保留其他壁纸/未知字段；无设置 UI 前用 `SetValue` 或手改文件。
 
 ---
 
 ## 9. 接手 checklist（下次会话/下一个接手人先做这些）
 
-1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\host\input_router.cpp`（RawInput 捕获/过滤/图标命中测试/坐标换算）、`src\core\wallpaper_package.{h,cpp}`（壁纸包校验）、`src\players\player.h`（Player 接口）、`src\players\web\web_player.cpp`（WebView2 composition hosting + `OnInput`/SendMouseInput/CursorChanged）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、播放器与输入路由编排）；
-2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\...` 测试 web/video 包；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；
-3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 3（AudioBus/SystemBus/PropertyStore/协议 v2 与自动暂停规则）**；随后 Step 4 键盘/麦克风权限、Step 5 多进程与 UI；补测多屏与系统事件；
-4. 阶段 A、Phase 1 MVP、**Step 1 与 Step 2** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。
+1. 读本文件 + `src\host\desktop_layer.cpp`（挂载/z 序）、`src\host\render_host.cpp`（DComp visual/叠加层/演示内容显隐）、`src\host\input_router.cpp`（RawInput 捕获/过滤/图标命中测试/坐标换算）、`src\host\audio_bus.cpp`（WASAPI loopback/重采样/FFT/128 段频谱）、`src\host\system_bus.cpp`（时间/电源/显示/全屏/锁屏/远程）、`src\core\wallpaper_package.{h,cpp}`（壁纸包与属性定义校验）、`src\core\pause_state.{h,cpp}`（暂停原因聚合）、`src\core\property_store.{h,cpp}`（settings.json 属性持久化）、`src\players\player.h`（Player 接口：生命周期 + 输入/属性/音频/系统事件）、`src\players\web\web_player.cpp`（WebView2 composition hosting + 协议 v2 + SendMouseInput/CursorChanged）、`src\players\video\video_player.cpp`（mpv 子进程 + 异步 IPC）、`src\core\app.cpp`（看门狗、事件恢复、暂停聚合、宿主服务编排）；
+2. `cmd /c build.bat` 构建（会自动补 WebView2 SDK 与 mpv）→ 把视频放到 `assets\wallpapers\demo-video\video.mp4` → 运行 `build\bin\LiveWallpaper.exe`；或 `--wallpaper test_resource\...` 测试 web/video 包（Step 3 验证用 `test_resource\step3-viz`，含 `system-audio` 权限与 6 种属性）；Win+D 查看视频壁纸，日志在 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；属性文件 `%APPDATA%\LiveWallpaper\settings.json`；
+3. 下一步优先级：**按 `docs/PHASE1_PLAN.md` 做 Step 4（键盘与麦克风权限模型：manifest permissions 生效、键盘全局捕获+注入严格门控、WebView2 PermissionRequested 麦克风授权、安全测试）**；随后 Step 5 多进程与 UI；补测多屏与系统事件、真实设备切换/拔电/远程桌面；
+4. 阶段 A、Phase 1 MVP、**Step 1、Step 2 与 Step 3** 已完成；每完成一步都要更新本文档验证记录与已知问题、做脱敏扫描并 commit + push。

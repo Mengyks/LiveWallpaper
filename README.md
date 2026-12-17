@@ -9,6 +9,7 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 - **JS 事件协议 v1 已接入**：Web 壁纸页面 `ready` 上报、宿主 `state`（暂停/恢复）下发、JS 执行后回传 `state`、视频 `error` 上报；`Ctrl+Alt+P` 热键可切换暂停/恢复（对 web 与 video 播放器均生效）。
 - **Step 1 已完成（壁纸包 + Player 抽象 + mpv 视频播放器）**：`wallpaper.json` 壁纸包加载与校验、`Player` 统一接口与 `PlayerRegistry`（`web` → WebView2、`video` → mpv 子进程）；本地视频文件可经 mpv 硬解循环播放并支持暂停/恢复。完整暂停策略与配置界面尚未实现。
 - **Step 2 已完成（InputRouter 鼠标交互转发）**：RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 桌面/图标/暂停过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`（移动/按下/抬起/滚轮/拖拽/离开）；移动限速 16ms，按下/抬起/滚轮不丢；普通应用窗口与暂停状态不转发；桌面图标默认不转发（`LWP_INPUT_OVER_ICONS=1` 可临时开启）；页面光标变化（`CursorChanged`）尝试跟随。
+- **Step 3 已完成（AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停）**：WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限控制）；时间/电源/显示/全屏/锁屏/远程桌面系统状态；暂停原因聚合（用户热键/全屏应用/电池/锁屏/远程桌面，任一原因即暂停）；壁纸属性定义解析、持久化到 `%APPDATA%\LiveWallpaper\settings.json` 并支持手改热更新；JS 事件协议 v2（`state.reasons`/`properties`/`audio`/`system`，完整 JSON 解析，非法/未知消息只告警不崩溃）。
 
 ## 构建
 
@@ -62,8 +63,8 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 | `entry` | 必填，入口文件（包内相对路径；不能是绝对路径或包含 `..`） |
 | `thumbnail` | 可选预览图（包内相对路径，壁纸库用） |
 | `requiredFiles` | 可选，入口之外的必需文件数组（缺失则校验失败、回退演示动画） |
-| `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝（当前仅解析/校验，能力在后续步骤生效） |
-| `properties` | 可选对象，用户可调属性定义（Step 3 使用；当前只校验类型） |
+| `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝；`system-audio` 已在 Step 3 生效（控制 `audio` 事件），其余能力在 Step 4 权限模型生效 |
+| `properties` | 可选对象，用户可调属性定义：`slider`（`min`/`max`/`step`/`default`）、`color`（`#RRGGBB`）、`dropdown`（`options`/`default`）、`checkbox`、`text`、`file`（可选 `label`）；当前值持久化到 `%APPDATA%\LiveWallpaper\settings.json` |
 | `arguments` | 可选播放参数，`type: video` 生效：`loop`（默认 `true`）、`muted`（默认 `true`）、`hwdec`（默认 `"auto-safe"`）、`mpvArgs`（追加给 mpv 的参数数组） |
 
 `type: web` 示例（即默认 demo-video 包）：
@@ -113,36 +114,64 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 - **调试**：`LWP_INPUT_LOG=1` 会记录每个转发事件（便于排查坐标/事件问题）。
 - **限制**：跨屏 span/duplicate 布局未实现，多屏本机未实测；键盘与输入法在 Step 4 接入；`pointer` 权限暂未用 manifest 门控（Step 4 统一权限模型）；mpv 视频壁纸不接收鼠标输入。
 
+### 系统能力与自动暂停（Step 3）
+
+- **自动暂停（PauseState 聚合）**：暂停原因有 `user`（`Ctrl+Alt+P`）、`fullscreen`（前台窗口覆盖整块显示器，如全屏视频/无边框游戏）、`battery`（电池供电，未接电源）、`locked`（会话锁定）、`remote`（远程桌面）；**任一原因存在即暂停**，全部解除后自动恢复。暂停时 Web/视频播放器同步暂停，Web 页面收到 `state`（含 `reasons`）且停止接收 `audio`，`InputRouter` 停止转发鼠标。每 500ms 巡检一次条件；`WM_WTSSESSION_CHANGE` 驱动锁屏/解锁，`WM_POWERBROADCAST`/`WM_DISPLAYCHANGE` 即时刷新。
+- **系统音频频谱（AudioBus）**：壁纸包声明 `"system-audio"` 权限时启动独立采集线程：默认输出设备 WASAPI loopback → 声道平均降混 → 重采样 48kHz → Hann 窗 2048 点 FFT → 128 个对数频段（20Hz–16kHz）归一化 [0,1]，约 30Hz 更新；默认设备切换/失效自动重建采集；无设备/静音时输出全 0 帧。页面上报 `ready` 且未暂停时才会收到 `audio` 事件。系统静音/音量为 0 时频谱接近 0；独占模式音频不经过 loopback。
+- **壁纸属性（PropertyStore）**：`wallpaper.json` 的 `properties` 定义解析后，当前值保存在 `%APPDATA%\LiveWallpaper\settings.json`（首次运行自动生成，可用文本编辑器手改）：
+
+  ```json
+  {
+    "version": 1,
+    "wallpapers": {
+      "step3-viz": { "properties": { "gain": 1.6, "color": "#33ddff", "mode": "ring" } }
+    }
+  }
+  ```
+
+  App 看门狗每 500ms 检查文件修改并热加载（校验类型/范围，非法值回退默认值并告警）；页面 `ready` 时收到完整 `properties` 事件，之后每次变更实时推送。当前无设置界面，后续设置 UI 通过 `PropertyStore::SetValue` 修改。
+
 | 热键 | 作用 |
 |---|---|
 | `Ctrl+Alt+Q` | 退出程序（销毁宿主窗口与 mpv 子进程，桌面恢复原样） |
 | `Ctrl+Alt+R` | 强制重新挂载（验证恢复逻辑） |
-| `Ctrl+Alt+P` | 暂停/恢复当前壁纸（Web 壁纸经 JS 事件协议下发 `state`；视频壁纸经 mpv IPC） |
+| `Ctrl+Alt+P` | 切换用户暂停原因（与其他自动暂停原因聚合；见“系统能力与自动暂停”） |
 
-### JS 事件协议 v1（最小可用，Web 壁纸）
+### JS 事件协议 v2（Web 壁纸）
 
-消息均为 JSON 对象，带 `version: 1`；WebView2 的 JS 桥为 `window.chrome.webview`。
+消息均为 JSON 对象，宿主发送 `version: 2`，接收 `version: 1/2`（兼容旧页面）；WebView2 JS 桥为 `window.chrome.webview`。宿主侧使用 `src/common/json` 完整解析/序列化，非法 JSON / 非对象 / 缺少 `type` / 不支持的版本 / 未知类型只写告警日志并忽略，不会崩溃。
 
-| 方向 | 消息 | 含义 |
-|---|---|---|
-| 宿主 → JS | `{"version":1,"type":"state","paused":true\|false}` | 暂停/恢复视频 |
-| JS → 宿主 | `{"version":1,"type":"ready","video":{...}}` | 页面与视频元数据就绪 |
-| JS → 宿主 | `{"version":1,"type":"state","paused":true\|false}` | 执行指令后的真实状态 |
-| JS → 宿主 | `{"version":1,"type":"error","message":"..."}` | 视频/播放错误 |
+宿主 → JS：
 
-宿主在收到 `ready` 后会自动同步当前暂停状态，因此重挂/Explorer 重启后暂停状态不会丢失。协议解析目前是简化实现，扩展事件类型前会替换为正式 JSON 库（壁纸包解析与 mpv IPC 已使用 `src/common/json`）。
+| 消息 | 含义 |
+|---|---|
+| `{"version":2,"type":"state","paused":bool,"reasons":["user",...]}` | 暂停/恢复 + 生效的原因列表（`user`/`fullscreen`/`battery`/`locked`/`remote`） |
+| `{"version":2,"type":"properties","values":{...}}` | 属性当前值快照（页面 `ready` 时及每次变更） |
+| `{"version":2,"type":"audio","bands":[128 个 0..1 数值]}` | 系统音频频谱（约 30Hz；需 `system-audio` 权限；暂停时不发送） |
+| `{"version":2,"type":"system","time":{...},"power":{...},"display":{...},"session":{...},"fullscreen":bool}` | 系统状态（约 1Hz 或变化时）；`time` 含 `unixMs/utcOffsetMinutes/year/month/day/hour/minute/second/weekday`，`power` 含 `onAc/hasBattery/batteryPercent/charging`，`display` 含 `count/width/height/dpi/scale`，`session` 含 `locked/remote` |
 
-日志位于 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）；壁纸包加载结果、mpv 启动命令、IPC 事件、播放器切换（隐藏/恢复演示动画）都会记录。
+JS → 宿主：
+
+| 消息 | 含义 |
+|---|---|
+| `{"version":1\|2,"type":"ready","video":{...}}` | 页面就绪（`video` 可选）；宿主回发当前 `state`/`properties`/`system`，之后开始推送 `audio` |
+| `{"version":1\|2,"type":"state","paused":bool}` | 页面回传执行暂停/恢复后的真实状态（仅日志） |
+| `{"version":1\|2,"type":"error","message":"..."}` | 视频/页面错误 |
+
+未知命名空间 `media`/`pointer`/`key` 预留给后续步骤。宿主在收到 `ready` 后自动同步状态，因此重挂/Explorer 重启后暂停原因、属性值和系统快照不丢失。
+
+日志位于 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）；壁纸包加载结果、mpv 启动命令、IPC 事件、播放器/宿主服务状态切换、暂停原因聚合都会记录（音频频谱不逐帧写日志）。
 
 ## 代码结构
 
 ```
 src\
-  common\     日志（log）、最小 JSON 解析（json）、编码转换（text）
-  core\       主服务（app）、壁纸包（wallpaper_package：wallpaper.json 解析/校验）
-  host\       桌面挂载层（desktop_layer）+ DComp 渲染宿主（render_host）+ 鼠标输入路由（input_router）
+  common\     日志（log）、JSON 解析/序列化（json）、编码转换（text）
+  core\       主服务（app）、壁纸包（wallpaper_package）、暂停原因聚合（pause_state）、属性存储（property_store）
+  host\       桌面挂载层（desktop_layer）、DComp 渲染宿主（render_host）、鼠标输入路由（input_router）、
+              系统音频频谱（audio_bus）、系统状态总线（system_bus）
   players\    player（Player 抽象接口）、player_registry（按壁纸包 type 创建）
-    web\      web_player（WebView2 composition hosting）
+    web\      web_player（WebView2 composition hosting，协议 v2 事件）
     video\    video_player（mpv 子进程 + JSON IPC）
   ui\         设置界面，后续阶段填充
 assets\       壁纸资源（demo-video 的 wallpaper.json + HTML 页面；本地视频不入库）

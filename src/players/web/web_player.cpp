@@ -20,6 +20,7 @@
 #include "players/web/web_player.h"
 
 #include "common/log.h"
+#include "common/text.h"
 
 #include "WebView2EnvironmentOptions.h"
 
@@ -102,51 +103,32 @@ std::wstring EncodeUrlPath(const std::wstring& path)
     return std::wstring(out.begin(), out.end());
 }
 
-// 从扁平 JSON 里提取字符串字段，例如 ExtractJsonStringField(json, "type")。
-// 这是给 v1 简单协议用的最小实现：只处理 "key": "value" 形式（支持 \" 转义），
-// 不处理嵌套对象/数组/Unicode 转义；等协议复杂化后替换成正式 JSON 库。
-std::string ExtractJsonStringField(std::string_view json, std::string_view field)
+// 构造协议 v2 消息骨架：{"version":2,"type":"..."}
+json::Value MakeProtocolMessage(const char* type)
 {
-    const std::string needle = std::format("\"{}\"", field);
-    size_t pos = json.find(needle);
-    if (pos == std::string_view::npos)
+    json::Value message = json::Value::MakeObject({});
+    message.Set("version", json::Value::MakeNumber(2));
+    message.Set("type", json::Value::MakeString(type));
+    return message;
+}
+
+// 把逗号分隔的暂停原因列表拆成字符串数组（"user,fullscreen" → ["user","fullscreen"]）
+std::vector<std::string> SplitCsv(std::string_view text)
+{
+    std::vector<std::string> out;
+    std::size_t start = 0;
+    while (start < text.size())
     {
-        return {};
-    }
-    pos += needle.size();
-    auto skipSpace = [&]() {
-        while (pos < json.size() && (json[pos] == ' ' || json[pos] == '\t' ||
-                                     json[pos] == '\r' || json[pos] == '\n'))
+        std::size_t comma = text.find(',', start);
+        if (comma == std::string_view::npos)
         {
-            ++pos;
+            comma = text.size();
         }
-    };
-    skipSpace();
-    if (pos >= json.size() || json[pos] != ':')
-    {
-        return {};
-    }
-    ++pos;
-    skipSpace();
-    if (pos >= json.size() || json[pos] != '"')
-    {
-        return {};
-    }
-    ++pos;
-    std::string out;
-    while (pos < json.size())
-    {
-        const char c = json[pos++];
-        if (c == '\\' && pos < json.size())
+        if (comma > start)
         {
-            out.push_back(json[pos++]);  // 简化处理：直接取转义后的字符
-            continue;
+            out.emplace_back(text.substr(start, comma - start));
         }
-        if (c == '"')
-        {
-            break;
-        }
-        out.push_back(c);
+        start = comma + 1;
     }
     return out;
 }
@@ -175,6 +157,8 @@ bool WebPlayer::Start(const core::WallpaperPackage& package)
     }
     assetDir_ = assetDir;
     entryPage_ = entryPage;
+    // 是否允许推送系统音频频谱（协议 v2 audio 事件）：由壁纸包 manifest 的 permissions 决定
+    systemAudioAllowed_ = package.HasPermission(L"system-audio");
 
     const std::wstring userDataFolder = WebViewUserDataFolder();
 
@@ -660,10 +644,11 @@ void WebPlayer::OnInput(const InputEvent& event)
     }
 }
 
-// 处理 JS 发来的消息（协议 v1，详见 web_player.h 顶部说明）：
-//   ready → 页面+视频元数据就绪；标记 ready 并立刻把当前 paused_ 状态同步给页面
-//   state → JS 执行完暂停/恢复指令后的真实状态回传（仅日志）
-//   error → JS 上报的视频/播放错误
+// 处理 JS 通过 chrome.webview.postMessage 发来的 JSON 消息（协议 v2，兼容 version 1）：
+//   ready → 页面就绪：标记 ready，并同步当前 state / properties / system（之后 App 推送 audio）
+//   state → 页面回传执行暂停/恢复后的真实状态（仅日志）
+//   error → 页面上报的错误/视频播放错误
+//   非法 JSON / 非对象 / 缺 type / 不支持的版本 / 未知类型：写告警并忽略，不影响宿主运行
 void WebPlayer::OnWebMessage(std::size_t displayIndex, std::string_view json)
 {
     DisplayEntry* entry = FindEntry(displayIndex);
@@ -672,13 +657,48 @@ void WebPlayer::OnWebMessage(std::size_t displayIndex, std::string_view json)
         return;  // 显示器已卸载，消息直接忽略
     }
 
-    const std::string type = ExtractJsonStringField(json, "type");
+    json::Value doc;
+    json::ParseError parseError;
+    if (!json::Parse(json, doc, &parseError))
+    {
+        log::Warn("JS 事件：display={} 非法 JSON（{}；原始内容：{}）", displayIndex,
+                  parseError.message, json);
+        return;
+    }
+    if (!doc.IsObject())
+    {
+        log::Warn("JS 事件：display={} 顶层不是对象（{}）", displayIndex, json);
+        return;
+    }
+    const json::Value* typeValue = doc.Find("type");
+    if (!typeValue || !typeValue->IsString() || typeValue->StringValue().empty())
+    {
+        log::Warn("JS 事件：display={} 缺少字符串字段 type（{}）", displayIndex, json);
+        return;
+    }
+    const json::Value* versionValue = doc.Find("version");
+    const std::int64_t version = versionValue ? versionValue->IntValue(-1) : -1;
+    if (version != 1 && version != 2)
+    {
+        log::Warn("JS 事件：display={} 不支持的协议版本（{}）", displayIndex, json);
+        return;
+    }
+
+    const std::string& type = typeValue->StringValue();
     if (type == "ready")
     {
         entry->ready = true;
-        log::Info("JS 事件：display={} ready（{}）", displayIndex, json);
-        // 页面就绪后同步当前状态：如果之前处于暂停，重建/重挂后依然保持暂停
+        log::Info("JS 事件：display={} ready（v{}：{}）", displayIndex, version, json);
+        // 页面就绪后同步当前状态（重挂/Explorer 重启后状态不丢）
         SendStateTo(*entry);
+        if (hasProperties_)
+        {
+            SendPropertiesTo(*entry);
+        }
+        if (hasSystemState_)
+        {
+            SendSystemTo(*entry);
+        }
     }
     else if (type == "state")
     {
@@ -690,8 +710,79 @@ void WebPlayer::OnWebMessage(std::size_t displayIndex, std::string_view json)
     }
     else
     {
-        log::Warn("JS 事件：display={} 未知类型（{}）", displayIndex, json);
+        log::Warn("JS 事件：display={} 未知类型 \"{}\"（{}）", displayIndex, type, json);
     }
+}
+
+// 协议 v2 state 消息：暂停状态 + 暂停原因数组
+std::wstring WebPlayer::BuildStateJson() const
+{
+    json::Value message = MakeProtocolMessage("state");
+    message.Set("paused", json::Value::MakeBool(paused_));
+    json::Value reasons = json::Value::MakeArray({});
+    if (paused_)
+    {
+        for (const std::string& reason : SplitCsv(pauseReasons_))
+        {
+            reasons.Push(json::Value::MakeString(reason));
+        }
+    }
+    message.Set("reasons", reasons);
+    return text::Utf8ToWide(json::Serialize(message));
+}
+
+// 协议 v2 properties 消息：当前属性值（完整快照，初始化与每次变更都发送）
+std::wstring WebPlayer::BuildPropertiesJson() const
+{
+    json::Value message = MakeProtocolMessage("properties");
+    json::Value values = json::Value::MakeObject({});
+    for (const auto& [key, value] : propertyValues_)
+    {
+        values.Set(key, value);
+    }
+    message.Set("values", values);
+    return text::Utf8ToWide(json::Serialize(message));
+}
+
+// 协议 v2 system 消息：时间 / 电源 / 显示 / 会话 / 全屏状态
+std::wstring WebPlayer::BuildSystemJson(const core::SystemState& state) const
+{
+    json::Value message = MakeProtocolMessage("system");
+
+    json::Value time = json::Value::MakeObject({});
+    time.Set("unixMs", json::Value::MakeNumber(static_cast<double>(state.unixMs)));
+    time.Set("utcOffsetMinutes", json::Value::MakeNumber(state.utcOffsetMinutes));
+    time.Set("year", json::Value::MakeNumber(state.year));
+    time.Set("month", json::Value::MakeNumber(state.month));
+    time.Set("day", json::Value::MakeNumber(state.day));
+    time.Set("hour", json::Value::MakeNumber(state.hour));
+    time.Set("minute", json::Value::MakeNumber(state.minute));
+    time.Set("second", json::Value::MakeNumber(state.second));
+    time.Set("weekday", json::Value::MakeNumber(state.weekday));
+    message.Set("time", time);
+
+    json::Value power = json::Value::MakeObject({});
+    power.Set("onAc", json::Value::MakeBool(state.onAcPower));
+    power.Set("hasBattery", json::Value::MakeBool(state.hasBattery));
+    power.Set("batteryPercent", json::Value::MakeNumber(state.batteryPercent));
+    power.Set("charging", json::Value::MakeBool(state.charging));
+    message.Set("power", power);
+
+    json::Value display = json::Value::MakeObject({});
+    display.Set("count", json::Value::MakeNumber(state.monitorCount));
+    display.Set("width", json::Value::MakeNumber(state.primaryWidth));
+    display.Set("height", json::Value::MakeNumber(state.primaryHeight));
+    display.Set("dpi", json::Value::MakeNumber(state.dpi));
+    display.Set("scale", json::Value::MakeNumber(state.scale));
+    message.Set("display", display);
+
+    json::Value session = json::Value::MakeObject({});
+    session.Set("locked", json::Value::MakeBool(state.sessionLocked));
+    session.Set("remote", json::Value::MakeBool(state.remoteSession));
+    message.Set("session", session);
+
+    message.Set("fullscreen", json::Value::MakeBool(state.fullscreenAppActive));
+    return text::Utf8ToWide(json::Serialize(message));
 }
 
 // 向单个页面发送宿主状态事件（PostWebMessageAsJson：JS 侧 event.data 直接是解析好的对象）
@@ -701,26 +792,66 @@ void WebPlayer::SendStateTo(DisplayEntry& entry)
     {
         return;
     }
-    const std::wstring json = paused_
-        ? L"{\"version\":1,\"type\":\"state\",\"paused\":true}"
-        : L"{\"version\":1,\"type\":\"state\",\"paused\":false}";
+    const std::wstring json = BuildStateJson();
     const HRESULT hr = entry.webview->PostWebMessageAsJson(json.c_str());
     if (FAILED(hr))
     {
-        log::Error("宿主事件发送失败：display={} state paused={} hr=0x{:08X}",
-                   entry.index, paused_, static_cast<unsigned>(hr));
+        log::Error("宿主事件发送失败：display={} state paused={} hr=0x{:08X}", entry.index,
+                   paused_, static_cast<unsigned>(hr));
+        return;
     }
-    else
+    log::Info("宿主事件：display={} state paused={} reasons=[{}]", entry.index, paused_,
+              paused_ ? pauseReasons_ : std::string());
+}
+
+void WebPlayer::SendPropertiesTo(DisplayEntry& entry)
+{
+    if (!entry.webview)
     {
-        log::Info("宿主事件：display={} state paused={}", entry.index, paused_);
+        return;
+    }
+    const std::wstring json = BuildPropertiesJson();
+    const HRESULT hr = entry.webview->PostWebMessageAsJson(json.c_str());
+    if (FAILED(hr))
+    {
+        log::Error("宿主事件发送失败：display={} properties hr=0x{:08X}", entry.index,
+                   static_cast<unsigned>(hr));
+        return;
+    }
+    log::Info("宿主事件：display={} properties（{}）", entry.index, WideToUtf8(json));
+}
+
+void WebPlayer::SendSystemTo(DisplayEntry& entry)
+{
+    if (!entry.webview)
+    {
+        return;
+    }
+    const std::wstring json = BuildSystemJson(lastSystemState_);
+    const HRESULT hr = entry.webview->PostWebMessageAsJson(json.c_str());
+    if (FAILED(hr))
+    {
+        if (!entry.systemLogged)
+        {
+            entry.systemLogged = true;
+            log::Error("宿主事件发送失败：display={} system hr=0x{:08X}", entry.index,
+                       static_cast<unsigned>(hr));
+        }
+        return;
+    }
+    if (!entry.systemLogged)
+    {
+        entry.systemLogged = true;
+        log::Info("宿主事件：display={} 开始接收 system 状态（约 1Hz/变化时）", entry.index);
     }
 }
 
-// 切换暂停状态：保存到 paused_，并广播给所有已 ready 的页面。
+// 切换暂停状态：保存到 paused_ 与 pauseReasons_，并广播给所有已 ready 的页面。
 // 未 ready 的页面在 ready 回调里会自动收到当前状态，不会漏发。
 void WebPlayer::SetPaused(bool paused, std::string_view reason)
 {
     paused_ = paused;
+    pauseReasons_ = paused ? std::string(reason) : std::string();
     std::size_t sent = 0;
     for (auto& entry : entries_)
     {
@@ -730,8 +861,99 @@ void WebPlayer::SetPaused(bool paused, std::string_view reason)
             ++sent;
         }
     }
-    log::Info("WebPlayer 暂停状态：paused={}（原因：{}），通知 {} 个就绪页面",
-              paused_, reason.empty() ? std::string_view("无") : reason, sent);
+    log::Info("WebPlayer 暂停状态：paused={}（原因：{}），通知 {} 个就绪页面", paused_,
+              reason.empty() ? std::string_view("无") : reason, sent);
+}
+
+// Step 3 宿主服务事件：属性值变化（初始化时 App 也会调用一次）
+void WebPlayer::OnPropertiesChanged(const core::PropertyValues& values)
+{
+    hasProperties_ = true;
+    propertyValues_ = values;
+    std::size_t sent = 0;
+    for (auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            SendPropertiesTo(*entry);
+            ++sent;
+        }
+    }
+    log::Info("宿主事件：properties 已更新（{} 项），通知 {} 个就绪页面", values.size(), sent);
+}
+
+// Step 3 宿主服务事件：音频频谱帧（约 30Hz）。
+// 仅当壁纸包声明 system-audio 权限、当前未暂停且页面已 ready 时投递；
+// 暂停时直接丢弃（音乐可视化随 PauseState 同步暂停/恢复）。
+void WebPlayer::OnAudioFrame(const core::AudioFrame& frame)
+{
+    if (!systemAudioAllowed_ || paused_)
+    {
+        return;
+    }
+    bool anyReady = false;
+    for (const auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            anyReady = true;
+            break;
+        }
+    }
+    if (!anyReady)
+    {
+        return;
+    }
+
+    json::Value message = MakeProtocolMessage("audio");
+    json::Value bands = json::Value::MakeArray({});
+    for (const float value : frame.bands)
+    {
+        // 保留 3 位小数：减小消息体积；静音时四舍五入为 0
+        const double rounded = std::round(static_cast<double>(value) * 1000.0) / 1000.0;
+        bands.Push(json::Value::MakeNumber(rounded));
+    }
+    message.Set("bands", bands);
+    const std::wstring json = text::Utf8ToWide(json::Serialize(message));
+
+    for (auto& entry : entries_)
+    {
+        if (!entry->ready || !entry->webview)
+        {
+            continue;
+        }
+        const HRESULT hr = entry->webview->PostWebMessageAsJson(json.c_str());
+        if (FAILED(hr))
+        {
+            if (!entry->audioFailLogged)
+            {
+                entry->audioFailLogged = true;
+                log::Error("宿主事件发送失败：display={} audio hr=0x{:08X}", entry->index,
+                           static_cast<unsigned>(hr));
+            }
+            continue;
+        }
+        if (!entry->audioLogged)
+        {
+            entry->audioLogged = true;
+            log::Info("宿主事件：display={} 开始推送 audio 频谱（{} 段，约 30Hz）", entry->index,
+                      core::kAudioBandCount);
+        }
+    }
+}
+
+// Step 3 宿主服务事件：系统状态快照（约 1Hz 或变化时）
+void WebPlayer::OnSystemState(const core::SystemState& state)
+{
+    hasSystemState_ = true;
+    lastSystemState_ = state;
+    for (auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            SendSystemTo(*entry);
+        }
+    }
 }
 
 void WebPlayer::SetEntryActive(DisplayEntry& entry, bool active)
@@ -799,6 +1021,9 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     entry.cursorToken = {};
     entry.inputFailLogged = false;
     entry.cursorLogged = false;
+    entry.audioLogged = false;
+    entry.audioFailLogged = false;
+    entry.systemLogged = false;
 }
 
 }  // namespace lwp::players

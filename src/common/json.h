@@ -75,6 +75,16 @@ public:
     // 在对象里按 key 查找字段；不存在或不是对象时返回 nullptr
     const Value* Find(std::string_view key) const;
 
+    // 修改对象/数组（便于构造协议消息与合并设置）：
+    //   Set ：对象中插入或替换字段（当前为 Null 时自动转为 Object；非对象忽略）
+    //   Push：数组末尾追加元素（当前为 Null 时自动转为 Array；非数组忽略）
+    void Set(std::string key, Value value);
+    void Push(Value value);
+
+    // 相等比较（递归比较类型与内容；用于属性值变化判断、map 比较）
+    bool operator==(const Value& other) const;
+    bool operator!=(const Value& other) const { return !(*this == other); }
+
 private:
     Type type_ = Type::Null;
     bool bool_ = false;
@@ -96,5 +106,9 @@ struct ParseError
 //   - 解析完成后只允许剩余空白，尾随内容视为错误；
 //   - 成功返回 true 并写入 out；失败返回 false（out 不变）并填写 error（若提供）。
 bool Parse(std::string_view text, Value& out, ParseError* error = nullptr);
+
+// 序列化为紧凑 UTF-8 JSON 文本（对象保持插入顺序；字符串转义引号/反斜杠/控制字符，
+// 非 ASCII 的 UTF-8 字节原样输出；非有限数字输出 null）。
+std::string Serialize(const Value& value);
 
 }  // namespace lwp::json

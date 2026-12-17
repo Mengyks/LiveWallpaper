@@ -10,6 +10,7 @@
 
 #include <cerrno>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <format>
 #include <limits>
@@ -546,10 +547,185 @@ const Value* Value::Find(std::string_view key) const
     return nullptr;
 }
 
+void Value::Set(std::string key, Value value)
+{
+    if (type_ == Type::Null)
+    {
+        type_ = Type::Object;
+        object_.clear();
+    }
+    if (type_ != Type::Object)
+    {
+        return;
+    }
+    for (auto& [existingKey, existingValue] : object_)
+    {
+        if (existingKey == key)
+        {
+            existingValue = std::move(value);
+            return;
+        }
+    }
+    object_.emplace_back(std::move(key), std::move(value));
+}
+
+void Value::Push(Value value)
+{
+    if (type_ == Type::Null)
+    {
+        type_ = Type::Array;
+        array_.clear();
+    }
+    if (type_ != Type::Array)
+    {
+        return;
+    }
+    array_.push_back(std::move(value));
+}
+
+bool Value::operator==(const Value& other) const
+{
+    if (type_ != other.type_)
+    {
+        return false;
+    }
+    switch (type_)
+    {
+    case Type::Null:
+        return true;
+    case Type::Bool:
+        return bool_ == other.bool_;
+    case Type::Number:
+        return number_ == other.number_;
+    case Type::String:
+        return string_ == other.string_;
+    case Type::Array:
+        return array_ == other.array_;  // 递归使用 Value::operator==
+    case Type::Object:
+        return object_ == other.object_;  // pair<string, Value> 逐项递归比较
+    }
+    return false;
+}
+
+namespace {
+
+// 字符串转义并加引号（UTF-8 字节原样输出，仅转义 JSON 要求转义的字符）
+void SerializeString(std::string_view text, std::string& out)
+{
+    out.push_back('"');
+    for (const unsigned char c : text)
+    {
+        switch (c)
+        {
+        case '"': out += "\\\""; break;
+        case '\\': out += "\\\\"; break;
+        case '\b': out += "\\b"; break;
+        case '\f': out += "\\f"; break;
+        case '\n': out += "\\n"; break;
+        case '\r': out += "\\r"; break;
+        case '\t': out += "\\t"; break;
+        default:
+            if (c < 0x20)
+            {
+                char buf[8];
+                std::snprintf(buf, sizeof(buf), "\\u%04X", static_cast<unsigned>(c));
+                out += buf;
+            }
+            else
+            {
+                out.push_back(static_cast<char>(c));
+            }
+            break;
+        }
+    }
+    out.push_back('"');
+}
+
+void SerializeValue(const Value& value, std::string& out)
+{
+    switch (value.GetType())
+    {
+    case Value::Type::Null:
+        out += "null";
+        break;
+    case Value::Type::Bool:
+        out += value.BoolValue() ? "true" : "false";
+        break;
+    case Value::Type::Number:
+    {
+        const double number = value.NumberValue();
+        if (!std::isfinite(number))
+        {
+            out += "null";
+            break;
+        }
+        char buf[40];
+        // 整数值输出成不带小数点的整数，其余用紧凑的 10 位有效精度
+        if (std::floor(number) == number && std::fabs(number) < 9.0e15)
+        {
+            std::snprintf(buf, sizeof(buf), "%.0f", number);
+        }
+        else
+        {
+            std::snprintf(buf, sizeof(buf), "%.10g", number);
+        }
+        out += buf;
+        break;
+    }
+    case Value::Type::String:
+        SerializeString(value.StringValue(), out);
+        break;
+    case Value::Type::Array:
+    {
+        out.push_back('[');
+        bool first = true;
+        for (const Value& item : value.ArrayValue())
+        {
+            if (!first)
+            {
+                out.push_back(',');
+            }
+            first = false;
+            SerializeValue(item, out);
+        }
+        out.push_back(']');
+        break;
+    }
+    case Value::Type::Object:
+    {
+        out.push_back('{');
+        bool first = true;
+        for (const auto& [key, item] : value.ObjectValue())
+        {
+            if (!first)
+            {
+                out.push_back(',');
+            }
+            first = false;
+            SerializeString(key, out);
+            out.push_back(':');
+            SerializeValue(item, out);
+        }
+        out.push_back('}');
+        break;
+    }
+    }
+}
+
+}  // namespace
+
 bool Parse(std::string_view text, Value& out, ParseError* error)
 {
     Parser parser(text);
     return parser.ParseDocument(out, error);
+}
+
+std::string Serialize(const Value& value)
+{
+    std::string out;
+    out.reserve(256);
+    SerializeValue(value, out);
+    return out;
 }
 
 }  // namespace lwp::json

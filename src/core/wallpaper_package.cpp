@@ -214,6 +214,254 @@ bool ParseArguments(const json::Value& args, const std::filesystem::path& manife
     return true;
 }
 
+// 颜色字符串格式：#RRGGBB（6 位十六进制）
+bool IsHexColor(std::string_view text)
+{
+    if (text.size() != 7 || text[0] != '#')
+    {
+        return false;
+    }
+    for (std::size_t i = 1; i < 7; ++i)
+    {
+        const char c = text[i];
+        const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') ||
+                         (c >= 'A' && c <= 'F');
+        if (!hex)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// 解析并校验 properties 定义（格式见 wallpaper_package.h 顶部说明）
+bool ParseProperties(const json::Value& properties, WallpaperPackage& out, std::string& error)
+{
+    for (const auto& [key, defVal] : properties.ObjectValue())
+    {
+        if (key.empty())
+        {
+            error = "wallpaper.json 的 properties 包含空字段名";
+            return false;
+        }
+        if (!defVal.IsObject())
+        {
+            error = std::format("wallpaper.json 的属性 \"{}\" 定义必须是对象", key);
+            return false;
+        }
+        for (const PropertyDefinition& existing : out.properties)
+        {
+            if (existing.key == key)
+            {
+                error = std::format("wallpaper.json 的属性 \"{}\" 重复定义", key);
+                return false;
+            }
+        }
+
+        PropertyDefinition def;
+        def.key = key;
+        const json::Value* typeVal = defVal.Find("type");
+        if (!typeVal || !typeVal->IsString() || typeVal->StringValue().empty())
+        {
+            error = std::format("wallpaper.json 的属性 \"{}\" 缺少非空字符串字段 type", key);
+            return false;
+        }
+        def.type = typeVal->StringValue();
+        const json::Value* labelVal = defVal.Find("label");
+        if (labelVal)
+        {
+            if (!labelVal->IsString())
+            {
+                error = std::format("wallpaper.json 的属性 \"{}\" 字段 label 必须是字符串", key);
+                return false;
+            }
+            def.label = labelVal->StringValue();
+        }
+        if (def.label.empty())
+        {
+            def.label = def.key;
+        }
+
+        const json::Value* defaultVal = defVal.Find("default");
+        if (def.type == "slider")
+        {
+            const json::Value* minVal = defVal.Find("min");
+            const json::Value* maxVal = defVal.Find("max");
+            const json::Value* stepVal = defVal.Find("step");
+            if (!minVal || !minVal->IsNumber() || !maxVal || !maxVal->IsNumber())
+            {
+                error = std::format("wallpaper.json 的属性 \"{}\"（slider）缺少数字字段 min/max",
+                                    key);
+                return false;
+            }
+            def.min = minVal->NumberValue();
+            def.max = maxVal->NumberValue();
+            if (!(def.min < def.max))
+            {
+                error = std::format("wallpaper.json 的属性 \"{}\"（slider）需要 min < max", key);
+                return false;
+            }
+            if (stepVal)
+            {
+                if (!stepVal->IsNumber() || stepVal->NumberValue() < 0.0)
+                {
+                    error = std::format(
+                        "wallpaper.json 的属性 \"{}\"（slider）的 step 必须是非负数字", key);
+                    return false;
+                }
+                def.step = stepVal->NumberValue();
+            }
+            if (!defaultVal || !defaultVal->IsNumber())
+            {
+                error = std::format("wallpaper.json 的属性 \"{}\"（slider）缺少数字字段 default",
+                                    key);
+                return false;
+            }
+            const double value = defaultVal->NumberValue();
+            if (value < def.min || value > def.max)
+            {
+                error = std::format(
+                    "wallpaper.json 的属性 \"{}\"（slider）default 超出 [min,max] 范围", key);
+                return false;
+            }
+            def.defaultValue = json::Value::MakeNumber(value);
+        }
+        else if (def.type == "color")
+        {
+            if (!defaultVal || !defaultVal->IsString() || !IsHexColor(defaultVal->StringValue()))
+            {
+                error = std::format(
+                    "wallpaper.json 的属性 \"{}\"（color）的 default 必须是 #RRGGBB 字符串", key);
+                return false;
+            }
+            def.defaultValue = json::Value::MakeString(defaultVal->StringValue());
+        }
+        else if (def.type == "dropdown")
+        {
+            const json::Value* optionsVal = defVal.Find("options");
+            if (!optionsVal || !optionsVal->IsArray() || optionsVal->ArrayValue().empty())
+            {
+                error = std::format(
+                    "wallpaper.json 的属性 \"{}\"（dropdown）缺少非空数组 options", key);
+                return false;
+            }
+            for (const json::Value& option : optionsVal->ArrayValue())
+            {
+                std::string value;
+                std::string label;
+                if (option.IsString())
+                {
+                    value = option.StringValue();
+                    label = value;
+                }
+                else if (option.IsObject())
+                {
+                    const json::Value* valueVal = option.Find("value");
+                    if (!valueVal || !valueVal->IsString() || valueVal->StringValue().empty())
+                    {
+                        error = std::format(
+                            "wallpaper.json 的属性 \"{}\"（dropdown）的选项缺少字符串 value", key);
+                        return false;
+                    }
+                    value = valueVal->StringValue();
+                    const json::Value* optLabel = option.Find("label");
+                    if (optLabel && optLabel->IsString())
+                    {
+                        label = optLabel->StringValue();
+                    }
+                    if (label.empty())
+                    {
+                        label = value;
+                    }
+                }
+                else
+                {
+                    error = std::format(
+                        "wallpaper.json 的属性 \"{}\"（dropdown）的选项必须是字符串或对象", key);
+                    return false;
+                }
+                for (const auto& existingOption : def.options)
+                {
+                    if (existingOption.first == value)
+                    {
+                        error = std::format(
+                            "wallpaper.json 的属性 \"{}\"（dropdown）存在重复选项值：{}", key,
+                            value);
+                        return false;
+                    }
+                }
+                def.options.emplace_back(std::move(value), std::move(label));
+            }
+            if (!defaultVal || !defaultVal->IsString())
+            {
+                error = std::format(
+                    "wallpaper.json 的属性 \"{}\"（dropdown）缺少字符串字段 default", key);
+                return false;
+            }
+            bool defaultFound = false;
+            for (const auto& option : def.options)
+            {
+                if (option.first == defaultVal->StringValue())
+                {
+                    defaultFound = true;
+                    break;
+                }
+            }
+            if (!defaultFound)
+            {
+                error = std::format(
+                    "wallpaper.json 的属性 \"{}\"（dropdown）default 不在 options 中", key);
+                return false;
+            }
+            def.defaultValue = json::Value::MakeString(defaultVal->StringValue());
+        }
+        else if (def.type == "checkbox")
+        {
+            if (defaultVal)
+            {
+                if (!defaultVal->IsBool())
+                {
+                    error = std::format(
+                        "wallpaper.json 的属性 \"{}\"（checkbox）的 default 必须是布尔值", key);
+                    return false;
+                }
+                def.defaultValue = json::Value::MakeBool(defaultVal->BoolValue());
+            }
+            else
+            {
+                def.defaultValue = json::Value::MakeBool(false);
+            }
+        }
+        else if (def.type == "text" || def.type == "file")
+        {
+            if (defaultVal)
+            {
+                if (!defaultVal->IsString())
+                {
+                    error = std::format(
+                        "wallpaper.json 的属性 \"{}\"（{}）的 default 必须是字符串", key,
+                        def.type);
+                    return false;
+                }
+                def.defaultValue = json::Value::MakeString(defaultVal->StringValue());
+            }
+            else
+            {
+                def.defaultValue = json::Value::MakeString("");
+            }
+        }
+        else
+        {
+            error = std::format(
+                "wallpaper.json 的属性 \"{}\" type 不支持：{}（支持 slider/color/dropdown/checkbox/text/file）",
+                key, def.type);
+            return false;
+        }
+        out.properties.push_back(std::move(def));
+    }
+    return true;
+}
+
 // 解析并校验 wallpaper.json（manifest 模式）
 bool LoadFromManifest(const std::filesystem::path& root, const std::filesystem::path& manifestPath,
                       WallpaperPackage& out, std::string& error)
@@ -394,12 +642,19 @@ bool LoadFromManifest(const std::filesystem::path& root, const std::filesystem::
         }
     }
 
-    // properties：Step 3 才会消费；当前只校验类型
+    // properties：用户可调属性定义（Step 3 解析并校验；值由 PropertyStore 持久化）
     const json::Value* properties = doc.Find("properties");
-    if (properties && !properties->IsObject())
+    if (properties)
     {
-        error = "wallpaper.json 字段 properties 必须是对象";
-        return false;
+        if (!properties->IsObject())
+        {
+            error = "wallpaper.json 字段 properties 必须是对象";
+            return false;
+        }
+        if (!ParseProperties(*properties, out, error))
+        {
+            return false;
+        }
     }
 
     // arguments：播放参数

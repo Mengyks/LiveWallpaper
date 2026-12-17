@@ -47,18 +47,21 @@
 //        → 逐个 CloseEntry：解绑事件、清空 RootVisualTarget、Close 控制器、释放 ComPtr
 //
 //  ---------------------------------------------------------------------------
-//  JS 事件协议 v1（最小可用版本）
+//  JS 事件协议 v2（Step 3 起；宿主发送 version=2，接收 version=1/2 兼容旧页面）
 //  ---------------------------------------------------------------------------
-//    宿主 → JS（PostWebMessageAsJson）：
-//      {"version":1,"type":"state","paused":true|false}    暂停/恢复视频
-//    JS → 宿主（WebMessageReceived）：
-//      {"version":1,"type":"ready","video":{...}}          页面+视频元数据就绪
-//      {"version":1,"type":"state","paused":true|false}    执行指令后的真实状态
-//      {"version":1,"type":"error","message":"..."}        视频/播放错误
-//    宿主收到 ready 后会把当前 paused_ 状态同步给该页面（重挂/Explorer 重启后状态不丢）；
-//    宿主调用 SetPaused()（当前由 Ctrl+Alt+P 热键触发）时向所有 ready 页面广播 state。
-//    消息均为扁平 JSON，Host 侧用简单的字符串字段提取（ExtractJsonStringField），
-//    后续协议复杂化时再替换成正式 JSON 解析库。
+//  宿主 → JS（PostWebMessageAsJson）：
+//    {"version":2,"type":"state","paused":bool,"reasons":["user",...]}   暂停/恢复 + 原因（任一原因存在即暂停）
+//    {"version":2,"type":"properties","values":{...}}                   属性当前值（ready 初始化 + 变更通知）
+//    {"version":2,"type":"audio","bands":[128 个数 0..1]}                音频频谱（约 30Hz；需 system-audio 权限；暂停时停发）
+//    {"version":2,"type":"system","time":{...},"power":{...},"display":{...},"session":{...},"fullscreen":bool}
+//                                                                        系统状态（约 1Hz 或变化时）
+//  JS → 宿主（WebMessageReceived）：
+//    {"version":1|2,"type":"ready",...}               页面就绪（宿主回发 state/properties/system，之后推送 audio）
+//    {"version":1|2,"type":"state","paused":bool}     页面回传实际状态（仅日志）
+//    {"version":1|2,"type":"error","message":"..."}   页面错误
+//  使用 common/json 完整解析（不再用简化字符串提取）；非法 JSON / 非对象 / 未知类型 /
+//  不支持的版本只写告警日志并忽略，不会崩溃。收到 ready 后同步当前暂停状态/属性/系统状态
+//  （重挂/Explorer 重启后状态不丢）；暂停状态（SetPaused）向所有 ready 页面广播 state。
 //
 //  ---------------------------------------------------------------------------
 //  鼠标输入（Step 2）
@@ -129,6 +132,14 @@ public:
     bool AcceptsInput() const override { return true; }
     void OnInput(const InputEvent& event) override;
 
+    // Step 3 宿主服务事件：
+    //   properties → 保存当前值并广播给已 ready 页面（页面 ready 时会自动补发）
+    //   audio      → 仅当包有 system-audio 权限、未暂停且页面 ready 时广播（约 30Hz）
+    //   system     → 保存快照并广播给已 ready 页面（页面 ready 时补发）
+    void OnPropertiesChanged(const core::PropertyValues& values) override;
+    void OnAudioFrame(const core::AudioFrame& frame) override;
+    void OnSystemState(const core::SystemState& state) override;
+
 private:
     // 每台显示器一条记录（生命周期与对应宿主窗口绑定）
     struct DisplayEntry
@@ -152,6 +163,9 @@ private:
         bool ready = false;                              // JS 是否已上报 ready（可接收 state 事件）
         bool inputFailLogged = false;                    // SendMouseInput 失败只记一次日志（防刷屏）
         bool cursorLogged = false;                       // CursorChanged 日志只记一次
+        bool audioLogged = false;                        // 开始推送 audio 频谱的日志只记一次
+        bool audioFailLogged = false;                    // audio 发送失败只记一次
+        bool systemLogged = false;                       // 开始推送 system 状态的日志只记一次
     };
 
     // 按显示器下标查找记录（异步回调里不保存裸指针，避免 DetachAll/erase 后悬空）
@@ -164,10 +178,16 @@ private:
     void OnControllerCreated(std::size_t displayIndex, ICoreWebView2CompositionController* comp);
     // 维护 active 状态与 activeCount_（页面成功加载/进程失败/关闭时调用）
     void SetEntryActive(DisplayEntry& entry, bool active);
-    // 处理 JS 通过 chrome.webview.postMessage 发来的 JSON 消息（ready/state/error）
+    // 处理 JS 通过 chrome.webview.postMessage 发来的 JSON 消息（协议 v2，兼容 v1）
     void OnWebMessage(std::size_t displayIndex, std::string_view json);
-    // 向单个就绪页面发送当前暂停状态：{"version":1,"type":"state","paused":...}
+    // 协议 v2 消息构造（UTF-8 JSON → 宽字符，直接交给 PostWebMessageAsJson）
+    std::wstring BuildStateJson() const;
+    std::wstring BuildPropertiesJson() const;
+    std::wstring BuildSystemJson(const core::SystemState& state) const;
+    // 向单个就绪页面发送：state（暂停状态+原因）/ properties（属性值）/ system（系统快照）
     void SendStateTo(DisplayEntry& entry);
+    void SendPropertiesTo(DisplayEntry& entry);
+    void SendSystemTo(DisplayEntry& entry);
     // 关闭并释放一个条目的所有 WebView2 资源
     void CloseEntry(DisplayEntry& entry);
 
@@ -180,6 +200,12 @@ private:
     std::vector<std::unique_ptr<DisplayEntry>> entries_;  // 每台显示器一条
     std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
     bool paused_ = false;          // 当前暂停状态（跨页面重建保留，页面 ready 时同步）
+    std::string pauseReasons_;     // 当前暂停原因 CSV（跨重挂保留；state.reasons 用）
+    bool systemAudioAllowed_ = false;  // 当前壁纸包是否声明 system-audio 权限（决定是否投递 audio）
+    bool hasProperties_ = false;       // 是否已收到属性值（App 在属性定义非空时推送）
+    core::PropertyValues propertyValues_;  // 最近一次属性值（页面 ready 时补发）
+    bool hasSystemState_ = false;      // 是否已有系统状态快照
+    core::SystemState lastSystemState_;  // 最近一次系统状态快照（页面 ready 时补发）
 };
 
 }  // namespace lwp::players

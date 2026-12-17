@@ -17,13 +17,17 @@
 //
 //  模块划分：
 //    common/log               最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
-//    common/json              最小 JSON 解析器（wallpaper.json、mpv IPC）
+//    common/json              完整 JSON 解析/序列化（wallpaper.json、mpv IPC、协议 v2、settings.json）
 //    common/text              UTF-16 ↔ UTF-8 转换
-//    core/wallpaper_package   壁纸包加载与校验（wallpaper.json / 旧 --wallpaper 兼容）
+//    core/wallpaper_package   壁纸包加载与校验（wallpaper.json 含 properties 定义 / 旧 --wallpaper 兼容）
+//    core/pause_state         暂停原因聚合（user/fullscreen/battery/locked/remote，任一原因即暂停）
+//    core/property_store      壁纸属性值存储（%APPDATA%\LiveWallpaper\settings.json，外部修改检测）
 //    host/desktop_layer       桌面挂载层：HWND 树操作、z 序看门狗（窗口挂到图标层下方）
 //    host/render_host         DComp 渲染宿主：D3D11/DXGI/DComp、组合交换链、visual 树
 //    host/input_router        鼠标输入路由（RawInput 全局捕获 → 过滤/换算 → Player::OnInput）
-//    players/player           Player 抽象接口（统一生命周期）
+//    host/audio_bus           系统音频频谱（WASAPI loopback → FFT → 128 段 ≈30Hz）
+//    host/system_bus          系统状态总线（时间/电源/显示/全屏/锁屏/远程 → 自动暂停 + system 事件）
+//    players/player           Player 抽象接口（统一生命周期与输入/属性/音频/系统事件入口）
 //    players/player_registry  按壁纸包 type 创建播放器
 //    players/web/web_player   WebView2 composition hosting 播放器（type: web）
 //    players/video/video_player  mpv 子进程 + IPC 播放器（type: video）
@@ -32,7 +36,7 @@
 //  全局热键：
 //    Ctrl+Alt+Q  退出程序（销毁宿主窗口，桌面恢复原样）
 //    Ctrl+Alt+R  强制重新挂载（测试恢复逻辑，不用重启 explorer）
-//    Ctrl+Alt+P  暂停/恢复视频壁纸（经 JS 事件协议下发 state 事件）
+//    Ctrl+Alt+P  暂停/恢复壁纸（用户暂停原因；与全屏/电池/锁屏等自动原因聚合）
 // ============================================================================
 
 #include "common/log.h"

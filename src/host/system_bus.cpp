@@ -1,0 +1,329 @@
+// ============================================================================
+//  host/system_bus 实现
+//
+//  阅读顺序：
+//    Start → Poll（RefreshRemote/RefreshPower/RefreshFullscreen/RefreshTime
+//    → UpdateConditions → EmitState）→ SetSessionLocked / OnDisplayChanged
+// ============================================================================
+
+#include "host/system_bus.h"
+
+#include "common/log.h"
+
+#include <windows.h>
+
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <string>
+#include <utility>
+
+namespace lwp::host {
+namespace {
+
+// 排除的桌面/任务栏窗口类：这些不是“应用”，不能触发全屏暂停
+bool IsShellWindowClass(const wchar_t* className)
+{
+    return wcscmp(className, L"Progman") == 0 || wcscmp(className, L"WorkerW") == 0 ||
+           wcscmp(className, L"SHELLDLL_DefView") == 0 ||
+           _wcsicmp(className, L"Shell_TrayWnd") == 0 ||
+           _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+}  // namespace
+
+SystemBus::SystemBus() = default;
+
+SystemBus::~SystemBus()
+{
+    Stop();
+}
+
+void SystemBus::Start(ConditionCallback onCondition, StateCallback onState)
+{
+    onCondition_ = std::move(onCondition);
+    onState_ = std::move(onState);
+    started_ = true;
+    hasEmitted_ = false;
+
+    // 测试开关：LWP_TEST_ON_BATTERY=1 模拟电池供电（仅验证暂停原因聚合用）
+    wchar_t value[16] = {};
+    const DWORD length = GetEnvironmentVariableW(L"LWP_TEST_ON_BATTERY", value, 16);
+    debugForceBattery_ = (length > 0 && length < 16 && value[0] == L'1');
+
+    // 初始化条件缓存（Start 前全部为 false；初始真正成立的条件会在 Poll 里触发回调）
+    prevFullscreen_ = false;
+    prevBattery_ = false;
+    prevLocked_ = false;
+    prevRemote_ = false;
+    state_ = core::SystemState{};
+    state_.onAcPower = true;
+
+    RefreshDisplay();
+    // 立即采集一次：条件成立会触发 onCondition，并推送首帧状态快照
+    Poll();
+}
+
+void SystemBus::Stop()
+{
+    started_ = false;
+    hasEmitted_ = false;
+    onCondition_ = nullptr;
+    onState_ = nullptr;
+    prevFullscreen_ = false;
+    prevBattery_ = false;
+    prevLocked_ = false;
+    prevRemote_ = false;
+}
+
+void SystemBus::Poll()
+{
+    if (!started_)
+    {
+        return;
+    }
+    bool dirty = false;
+    dirty |= RefreshRemote();
+    dirty |= RefreshPower();
+    dirty |= RefreshFullscreen();
+    dirty |= RefreshTime();
+    UpdateConditions();
+    if (dirty || !hasEmitted_)
+    {
+        hasEmitted_ = true;
+        EmitState();
+    }
+}
+
+void SystemBus::UpdateConditions()
+{
+    auto update = [this](core::PauseReason reason, bool& previous, bool current) {
+        if (previous == current)
+        {
+            return;
+        }
+        previous = current;
+        if (onCondition_)
+        {
+            onCondition_(reason, current);
+        }
+    };
+    update(core::PauseReason::Fullscreen, prevFullscreen_, state_.fullscreenAppActive);
+    update(core::PauseReason::Battery, prevBattery_, !state_.onAcPower);
+    update(core::PauseReason::RemoteSession, prevRemote_, state_.remoteSession);
+    update(core::PauseReason::Locked, prevLocked_, state_.sessionLocked);
+}
+
+void SystemBus::EmitState()
+{
+    if (onState_)
+    {
+        onState_(state_);
+    }
+}
+
+void SystemBus::SetSessionLocked(bool locked)
+{
+    if (!started_)
+    {
+        return;
+    }
+    if (state_.sessionLocked == locked)
+    {
+        return;
+    }
+    state_.sessionLocked = locked;
+    UpdateConditions();
+    hasEmitted_ = true;
+    EmitState();
+}
+
+void SystemBus::OnDisplayChanged()
+{
+    if (!started_)
+    {
+        return;
+    }
+    RefreshDisplay();
+    RefreshTime();
+    hasEmitted_ = true;
+    EmitState();
+}
+
+bool SystemBus::RefreshRemote()
+{
+    const bool remote = GetSystemMetrics(SM_REMOTESESSION) != 0;
+    if (state_.remoteSession == remote)
+    {
+        return false;
+    }
+    state_.remoteSession = remote;
+    return true;
+}
+
+bool SystemBus::RefreshPower()
+{
+    bool onAc = true;
+    bool hasBattery = false;
+    int percent = -1;
+    bool charging = false;
+
+    if (debugForceBattery_)
+    {
+        // 测试开关：模拟未接电源（电池 50%）
+        onAc = false;
+        hasBattery = true;
+        percent = 50;
+        charging = false;
+    }
+    else
+    {
+        SYSTEM_POWER_STATUS status = {};
+        if (GetSystemPowerStatus(&status))
+        {
+            // ACLineStatus：0=离线（电池供电），1=在线，255=未知（按在线处理）
+            onAc = status.ACLineStatus != 0;
+            // BatteryFlag 0x80 = 无系统电池；0xFF = 未知
+            hasBattery = (status.BatteryFlag & 0x80) == 0 && status.BatteryFlag != 0xFF;
+            percent = (status.BatteryLifePercent <= 100)
+                          ? static_cast<int>(status.BatteryLifePercent)
+                          : -1;
+            charging = (status.BatteryFlag & 0x08) != 0;
+        }
+    }
+
+    bool changed = false;
+    if (state_.onAcPower != onAc) { state_.onAcPower = onAc; changed = true; }
+    if (state_.hasBattery != hasBattery) { state_.hasBattery = hasBattery; changed = true; }
+    if (state_.batteryPercent != percent) { state_.batteryPercent = percent; changed = true; }
+    if (state_.charging != charging) { state_.charging = charging; changed = true; }
+    return changed;
+}
+
+bool SystemBus::RefreshFullscreen()
+{
+    const bool active = IsFullscreenWindow(GetForegroundWindow());
+    if (state_.fullscreenAppActive == active)
+    {
+        return false;
+    }
+    state_.fullscreenAppActive = active;
+    return true;
+}
+
+bool SystemBus::IsFullscreenWindow(HWND hwnd)
+{
+    if (!hwnd)
+    {
+        return false;
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId())
+    {
+        return false;  // 我们自己的控制/宿主窗口
+    }
+    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
+    {
+        return false;
+    }
+    wchar_t className[64] = {};
+    if (GetClassNameW(hwnd, className, 64) == 0)
+    {
+        return false;
+    }
+    if (IsShellWindowClass(className))
+    {
+        return false;  // 桌面/任务栏等 Shell 窗口
+    }
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!monitor)
+    {
+        return false;
+    }
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    RECT windowRect = {};
+    if (!GetMonitorInfoW(monitor, &info) || !GetWindowRect(hwnd, &windowRect))
+    {
+        return false;
+    }
+    // 窗口矩形覆盖整块显示器（允许 1 像素误差）：全屏视频/独占或边框全屏游戏/无边框全屏应用
+    constexpr LONG kTolerance = 1;
+    return windowRect.left <= info.rcMonitor.left + kTolerance &&
+           windowRect.top <= info.rcMonitor.top + kTolerance &&
+           windowRect.right >= info.rcMonitor.right - kTolerance &&
+           windowRect.bottom >= info.rcMonitor.bottom - kTolerance;
+}
+
+bool SystemBus::RefreshTime()
+{
+    SYSTEMTIME st = {};
+    GetLocalTime(&st);
+    const bool secondChanged = state_.year != st.wYear || state_.month != st.wMonth ||
+                               state_.day != st.wDay || state_.hour != st.wHour ||
+                               state_.minute != st.wMinute || state_.second != st.wSecond ||
+                               state_.weekday != st.wDayOfWeek;
+    state_.year = st.wYear;
+    state_.month = st.wMonth;
+    state_.day = st.wDay;
+    state_.hour = st.wHour;
+    state_.minute = st.wMinute;
+    state_.second = st.wSecond;
+    state_.weekday = st.wDayOfWeek;
+
+    const auto now = std::chrono::system_clock::now();
+    state_.unixMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                        now.time_since_epoch())
+                        .count();
+
+    // UTC 偏移：GetTimeZoneInformation 的 Bias 是“本地时间 → UTC”需要加的分钟数，取反即 UTC 偏移
+    TIME_ZONE_INFORMATION tz = {};
+    const DWORD tzId = GetTimeZoneInformation(&tz);
+    LONG bias = tz.Bias;
+    if (tzId == TIME_ZONE_ID_DAYLIGHT)
+    {
+        bias += tz.DaylightBias;
+    }
+    else if (tzId == TIME_ZONE_ID_STANDARD)
+    {
+        bias += tz.StandardBias;
+    }
+    state_.utcOffsetMinutes = -static_cast<int>(bias);
+    return secondChanged;
+}
+
+bool SystemBus::RefreshDisplay()
+{
+    const int count = GetSystemMetrics(SM_CMONITORS);
+    int width = GetSystemMetrics(SM_CXSCREEN);
+    int height = GetSystemMetrics(SM_CYSCREEN);
+
+    POINT origin = { 0, 0 };
+    const HMONITOR primary = MonitorFromPoint(origin, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    if (primary && GetMonitorInfoW(primary, &info))
+    {
+        width = info.rcMonitor.right - info.rcMonitor.left;
+        height = info.rcMonitor.bottom - info.rcMonitor.top;
+    }
+
+    int dpi = 96;
+    const UINT systemDpi = GetDpiForSystem();
+    if (systemDpi > 0)
+    {
+        dpi = static_cast<int>(systemDpi);
+    }
+    const double scale = static_cast<double>(dpi) / 96.0;
+
+    bool changed = false;
+    if (state_.monitorCount != count) { state_.monitorCount = count; changed = true; }
+    if (state_.primaryWidth != width) { state_.primaryWidth = width; changed = true; }
+    if (state_.primaryHeight != height) { state_.primaryHeight = height; changed = true; }
+    if (state_.dpi != dpi) { state_.dpi = dpi; changed = true; }
+    if (std::fabs(state_.scale - scale) > 1e-9) { state_.scale = scale; changed = true; }
+    return changed;
+}
+
+}  // namespace lwp::host

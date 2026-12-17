@@ -18,10 +18,14 @@ add_executable(LiveWallpaper WIN32
     src/common/log.cpp
     src/common/json.cpp
     src/core/app.cpp
+    src/core/pause_state.cpp
+    src/core/property_store.cpp
     src/core/wallpaper_package.cpp
+    src/host/audio_bus.cpp
     src/host/desktop_layer.cpp
     src/host/input_router.cpp
     src/host/render_host.cpp
+    src/host/system_bus.cpp
     src/players/player_registry.cpp
     src/players/web/web_player.cpp
     src/players/video/video_player.cpp

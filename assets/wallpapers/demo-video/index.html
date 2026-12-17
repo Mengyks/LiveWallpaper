@@ -42,15 +42,19 @@
 
   <script>
     // =========================================================================
-    // 宿主 ↔ JS 事件协议 v1（最小可用版本）
+    // 宿主 ↔ JS 事件协议 v2（本页面只用到 state；properties/audio/system 等事件会忽略）
     // -------------------------------------------------------------------------
-    // 消息统一是 JSON 对象，带 version 字段方便以后升级协议：
+    // 消息统一是 JSON 对象，带 version 字段：
     //   宿主 → JS：
-    //     { version: 1, type: "state", paused: true/false }   暂停/恢复视频
+    //     { version: 2, type: "state", paused: true/false, reasons: [...] }  暂停/恢复视频 + 原因
+    //     { version: 2, type: "properties", values: {...} }                  属性值（本页忽略）
+    //     { version: 2, type: "audio", bands: [128 个数] }                   音频频谱（需权限；本页忽略）
+    //     { version: 2, type: "system", time/power/display/session/fullscreen } 系统状态（本页忽略）
     //   JS → 宿主：
-    //     { version: 1, type: "ready", video: { width, height, duration, paused } }
-    //     { version: 1, type: "state", paused: true/false }   执行指令后的真实状态
-    //     { version: 1, type: "error", message: "..." }       视频/播放错误
+    //     { version: 2, type: "ready", video: { width, height, duration, paused } }
+    //     { version: 2, type: "state", paused: true/false }   执行指令后的真实状态
+    //     { version: 2, type: "error", message: "..." }       视频/播放错误
+    //   宿主接收 version 1/2 的页面消息（兼容旧页面）；未知类型/非法 JSON 只记告警不崩溃。
     //
     // WebView2 注入的 JS 桥在 window.chrome.webview 上：
     //   bridge.addEventListener('message', cb)  收宿主 PostWebMessageAsJson 发来的消息
@@ -76,7 +80,7 @@
         }
         readySent = true;
         post({
-          version: 1,
+          version: 2,
           type: 'ready',
           video: {
             width: video.videoWidth,
@@ -88,7 +92,7 @@
       }
 
       function sendState() {
-        post({ version: 1, type: 'state', paused: video.paused });
+        post({ version: 2, type: 'state', paused: video.paused });
       }
 
       // 视频元数据就绪 → 告诉宿主“页面准备好了”
@@ -102,7 +106,7 @@
       // 视频加载/解码出错 → 上报错误码（宿主日志里能看到）
       video.addEventListener('error', () => {
         const code = video.error ? video.error.code : 0;
-        post({ version: 1, type: 'error', message: 'video error ' + code });
+        post({ version: 2, type: 'error', message: 'video error ' + code });
       });
 
       // 监听宿主指令：目前只有 state（暂停/恢复）
@@ -116,7 +120,7 @@
         } else {
           const promise = video.play();
           if (promise && promise.catch) {
-            promise.catch((err) => post({ version: 1, type: 'error', message: String(err) }));
+            promise.catch((err) => post({ version: 2, type: 'error', message: String(err) }));
           }
         }
         // 响应宿主：回传指令执行后的真实 paused 状态（用于验证事件链路）

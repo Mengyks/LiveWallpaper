@@ -15,7 +15,16 @@
 //      "permissions": ["pointer"],    // 可选，授予页面的能力（默认全部拒绝）
 //                                     //   支持：pointer / keyboard / microphone /
 //                                     //         network / system-audio
-//      "properties": { ... },         // 可选，用户可调属性定义（Step 3 使用，当前只校验类型）
+//      "properties": {                // 可选，用户可调属性定义（Step 3 生效，值由 PropertyStore 持久化）
+//        "speed": { "type": "slider", "label": "速度", "min": 0.2, "max": 3, "step": 0.05, "default": 1 },
+//        "color": { "type": "color", "label": "颜色", "default": "#ffaa00" },
+//        "mode":  { "type": "dropdown", "label": "模式",
+//                   "options": [{"label":"慢","value":"slow"},{"label":"快","value":"fast"}],
+//                   "default": "slow" },
+//        "flag":  { "type": "checkbox", "label": "开关", "default": true },
+//        "note":  { "type": "text", "label": "文字", "default": "" },
+//        "file":  { "type": "file", "label": "文件", "default": "" }
+//      },
 //      "arguments": {                 // 可选，播放参数（type=video 时生效）
 //        "loop": true,                //   是否循环（默认 true）
 //        "muted": true,               //   是否静音（默认 true）
@@ -23,6 +32,8 @@
 //        "mpvArgs": ["--cache=no"]    //   追加给 mpv 的额外参数（可选）
 //      }
 //    }
+//  properties 支持的类型：slider（数值，带 min/max/step）/ color（#RRGGBB）/
+//  dropdown（options + default）/ checkbox（bool）/ text（字符串）/ file（字符串路径）。
 //
 //  兼容旧的 --wallpaper / LWP_WALLPAPER 用法（没有 wallpaper.json 时自动推断为临时包）：
 //    - 单个 HTML 文件         → type=web，root=文件所在目录，entry=文件名
@@ -35,12 +46,28 @@
 
 #pragma once
 
+#include "common/json.h"
+
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace lwp::core {
+
+// 用户可调属性定义（wallpaper.json 的 properties 字段；值由 PropertyStore 管理与持久化）
+struct PropertyDefinition
+{
+    std::string key;             // 属性键（包内唯一；在 JSON 里作为 properties 对象的字段名）
+    std::string type;            // slider / color / dropdown / checkbox / text / file
+    std::string label;           // 展示名（缺省用 key）
+    json::Value defaultValue;    // 默认值（类型由 type 决定）
+    double min = 0.0;            // slider：最小值
+    double max = 1.0;            // slider：最大值
+    double step = 0.0;           // slider：步进（0=连续）
+    std::vector<std::pair<std::string, std::string>> options;  // dropdown：(value, label)
+};
 
 // type=video 的播放参数（来自 wallpaper.json 的 arguments 字段）
 struct VideoArguments
@@ -62,6 +89,7 @@ struct WallpaperPackage
     std::wstring thumbnail;                  // 可选预览图（相对 root）
     std::vector<std::wstring> requiredFiles; // 入口之外必须存在的文件（相对 root）
     std::vector<std::wstring> permissions;   // 授予页面的权限（空 = 全部拒绝）
+    std::vector<PropertyDefinition> properties;  // 用户可调属性定义（可为空）
     VideoArguments video;                    // type=video 播放参数
     bool fromManifest = false;               // true=来自 wallpaper.json；false=旧用法推断的临时包
 
