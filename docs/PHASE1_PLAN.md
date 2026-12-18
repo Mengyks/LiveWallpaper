@@ -215,7 +215,7 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - **UI 独立进程 + IPC**：`MSLiveWallpaper.exe` 与核心 `LiveWallpaper.exe --managed` 已通过 stdin/stdout JSON 行 IPC 整合（4.19~4.20、4.23~4.25），验证项 1、3 已通过。
 - **播放器子进程隔离（4.26）**：`LiveWallpaper.exe --player-host` PlayerHost 子进程 + 核心 `RemotePlayer` 代理（IPC、作业对象、崩溃检测、500ms→5s 退避重启、状态重同步、连续 5 次异常回退演示动画）；web/video/gif/image 均已在子进程内验证，强杀 player-host 后核心检测并在约 0.8s 内重启恢复（视频/Web/图片/输入/音频/属性/暂停/桌面重建/退出清理全部验证）；验证项 2 已通过（多显示器仍单屏环境未实测）。详见 `docs/UI_PROTOTYPE.md` 6.4。
 - **预览加载修复（4.27）**：关闭 WebView2 SmartScreen 导航节流 + 修复 UI WebView2 释放重建后的预览虚拟主机映射；预览 iframe 加载由 ~2020ms 降至 ~18–72ms，隐藏 10 秒重建后仍正常。详见 `docs/UI_PROTOTYPE.md` 6.4。
-- **UI 增强（4.28）**：壁纸收藏（`favorites` 置顶）、卡片删除（确认后物理删除；当前壁纸自动切换/回退后再删）、文件拖放导入（WebView2 `postMessageWithAdditionalObjects` 真实路径）、主题适配品牌图标与多尺寸 `.exe` 图标、卡片网格去预留黑框/悬停底部名称浮层/选中微放大。
+- **UI 增强（4.28）**：壁纸收藏（`favorites` 置顶）、卡片删除（确认后物理删除；当前壁纸自动切换/回退后再删）、文件拖放导入（WebView2 `postMessageWithAdditionalObjects` 真实路径）、主题适配品牌图标与多尺寸 `.exe` 图标、卡片网格去预留黑框/悬停底部名称浮层/悬停与选中均微放大。
 - **剩余**：zip 导入/导出、规则/热键/暂停设置界面、多屏与系统事件补测、播放器子进程心跳/双显卡适配器核查。
 
 ---
