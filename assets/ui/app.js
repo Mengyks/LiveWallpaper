@@ -23,6 +23,12 @@
     '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 1.6c.95 5.85 4.6 9.5 10.4 10.4-5.8.9-9.45 4.55-10.4 10.4-.95-5.85-4.6-9.5-10.4-10.4C7.4 11.1 11.05 7.45 12 1.6Z" fill="url(#favStarGradient)"/></svg>';
   const DELETE_SVG =
     '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3.4 3.4l9.2 9.2M12.6 3.4l-9.2 9.2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="square"/></svg>';
+  const IMAGE_ICON_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2.5" fill="none" stroke="currentColor" stroke-width="1.5"/><circle cx="8.5" cy="9.5" r="1.5" fill="currentColor"/><path d="m4 17 4.5-4.5 3.5 3.5 3-2.5L20 17.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/></svg>';
+  const SPEAKER_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z" fill="currentColor"/><path d="M16 8.5a5 5 0 0 1 0 7M18.5 6a8.5 8.5 0 0 1 0 12" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
+  const SPEAKER_MUTED_SVG =
+    '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 9v6h4l5 4V5L8 9H4Z" fill="currentColor"/><path d="m16.5 9.5 5 5m0-5-5 5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>';
 
   const FILTERS = [
     { key: 'all', label: '全部' },
@@ -61,8 +67,6 @@
   const $ = (id) => document.getElementById(id);
   const els = {
     filterList: $('filterList'),
-    filterMatchCount: $('filterMatchCount'),
-    filterTotalCount: $('filterTotalCount'),
     searchInput: $('searchInput'),
     searchClear: $('searchClear'),
     sortSelect: $('sortSelect'),
@@ -78,6 +82,7 @@
     previewMeta: $('previewMeta'),
     previewSettings: $('previewSettings'),
     settingsControls: $('settingsControls'),
+    previewActions: $('previewActions'),
     btnApply: $('btnApply'),
     btnCancel: $('btnCancel'),
     currentThumb: $('currentThumb'),
@@ -85,10 +90,10 @@
     currentStatus: $('currentStatus'),
     btnPause: $('btnPause'),
     pauseGlyph: $('pauseGlyph'),
-    pauseLabel: $('pauseLabel'),
     volumeSlider: $('volumeSlider'),
     volumeValue: $('volumeValue'),
     btnMute: $('btnMute'),
+    muteGlyph: $('muteGlyph'),
     btnSettings: $('btnSettings'),
     btnImport: $('btnImport'),
     settingsModal: $('settingsModal'),
@@ -220,9 +225,6 @@
       btn.dataset.filter = def.key;
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
 
-      const box = el('span', 'filter-box');
-      box.innerHTML = CHECK_SVG;
-      btn.appendChild(box);
       btn.appendChild(el('span', 'filter-tag', def.label));
       btn.appendChild(el('span', 'filter-count', String(count)));
       btn.addEventListener('click', () => toggleFilter(def.key));
@@ -246,9 +248,6 @@
     if (ui.page < 1) ui.page = 1;
     const start = (ui.page - 1) * ui.pageSize;
     const pageItems = all.slice(start, start + ui.pageSize);
-
-    els.filterMatchCount.textContent = String(all.length);
-    els.filterTotalCount.textContent = String(state.wallpapers.length);
 
     const prevScroll = els.gridScroll.scrollTop;
     els.grid.replaceChildren();
@@ -345,7 +344,7 @@
 
     els.emptyState.hidden = pageItems.length > 0;
 
-    // 分页栏
+    // 分页：页码按钮 + 省略号
     els.pageInfo.textContent = `第 ${ui.page} / ${totalPages} 页 · 共 ${all.length} 项`;
     els.pager.replaceChildren();
     const addPageButton = (label, targetPage, opts = {}) => {
@@ -353,6 +352,7 @@
       b.type = 'button';
       if (opts.disabled) b.disabled = true;
       if (opts.title) b.title = opts.title;
+      if (opts.current) b.setAttribute('aria-current', 'page');
       b.addEventListener('click', () => {
         if (opts.disabled || opts.current || typeof targetPage !== 'number') return;
         ui.page = targetPage;
@@ -363,7 +363,7 @@
     addPageButton('‹', ui.page - 1, { disabled: ui.page <= 1, title: '上一页' });
     for (const n of pageNumbers(ui.page, totalPages)) {
       if (n === '…') {
-        els.pager.appendChild(el('span', 'page-info', '…'));
+        els.pager.appendChild(el('span', 'page-ellipsis', '…'));
       } else {
         addPageButton(String(n), n, { current: n === ui.page });
       }
@@ -402,8 +402,10 @@
 
   function makePickPlaceholder() {
     const ph = el('div', 'media-placeholder');
-    ph.appendChild(el('span', 'media-placeholder-mark', '▣'));
-    ph.appendChild(el('span', '', '从壁纸库中选择一张壁纸'));
+    const icon = el('span', 'media-placeholder-icon');
+    icon.innerHTML = IMAGE_ICON_SVG;
+    ph.appendChild(icon);
+    ph.appendChild(el('span', '', '选择壁纸以预览'));
     return ph;
   }
 
@@ -512,7 +514,7 @@
       if (!item) {
         if (kind === 'current') {
           const ph = el('div', 'media-placeholder small');
-          ph.appendChild(el('span', '', '无'));
+          ph.appendChild(el('span', '', '未应用壁纸'));
           root.appendChild(ph);
         } else {
           root.appendChild(makePickPlaceholder());
@@ -637,16 +639,14 @@
     els.previewMeta.replaceChildren();
 
     if (!item) {
-      els.previewMeta.appendChild(el('div', 'preview-title muted', '未选中壁纸'));
-      els.previewMeta.appendChild(el('div', 'preview-id', '点击预览图可查看大图与可调设置'));
+      els.previewMeta.hidden = true;
       els.previewSettings.hidden = true;
       els.settingsControls.replaceChildren();
-      els.btnApply.disabled = true;
-      els.btnApply.textContent = '应用';
-      els.btnCancel.disabled = true;
+      updatePreviewActions();
       return;
     }
 
+    els.previewMeta.hidden = false;
     els.previewMeta.appendChild(el('div', 'preview-title', item.title));
     els.previewMeta.appendChild(el('div', 'preview-id', `${item.id} · ${item.entry}`));
     const chips = el('div', 'chips');
@@ -672,11 +672,13 @@
   function updatePreviewActions() {
     const item = findSelected();
     if (!item) {
+      els.previewActions.hidden = true;
       els.btnApply.disabled = true;
       els.btnApply.textContent = '应用';
       els.btnCancel.disabled = true;
       return;
     }
+    els.previewActions.hidden = false;
     const isApplied = state.current.appliedId === item.id;
     els.btnApply.disabled = isApplied;
     els.btnApply.textContent = isApplied ? '已应用' : '应用';
@@ -868,11 +870,13 @@
     if (userPaused) {
       els.btnPause.classList.add('is-active');
       els.pauseGlyph.innerHTML = PLAY_SVG;
-      els.pauseLabel.textContent = '继续壁纸';
+      els.btnPause.title = '继续壁纸';
+      els.btnPause.setAttribute('aria-label', '继续壁纸');
     } else {
       els.btnPause.classList.remove('is-active');
       els.pauseGlyph.innerHTML = PAUSE_SVG;
-      els.pauseLabel.textContent = '暂停壁纸';
+      els.btnPause.title = '暂停壁纸';
+      els.btnPause.setAttribute('aria-label', '暂停壁纸');
     }
 
     if (Number(els.volumeSlider.value) !== Number(volume)) {
@@ -882,10 +886,14 @@
 
     if (cur.muted) {
       els.btnMute.classList.add('is-active');
-      els.btnMute.textContent = '取消静音';
+      els.muteGlyph.innerHTML = SPEAKER_MUTED_SVG;
+      els.btnMute.title = '取消静音';
+      els.btnMute.setAttribute('aria-label', '取消静音');
     } else {
       els.btnMute.classList.remove('is-active');
-      els.btnMute.textContent = '静音';
+      els.muteGlyph.innerHTML = SPEAKER_SVG;
+      els.btnMute.title = '静音';
+      els.btnMute.setAttribute('aria-label', '静音');
     }
   }
 
