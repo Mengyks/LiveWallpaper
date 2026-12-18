@@ -1,0 +1,23 @@
+{
+  "version": 1,
+  "id": "audio-bars",
+  "title": "音频律动",
+  "type": "web",
+  "entry": "index.html",
+  "permissions": ["system-audio"],
+  "properties": {
+    "color": { "type": "color", "label": "频谱颜色", "default": "#ffb454" },
+    "mode": {
+      "type": "dropdown",
+      "label": "显示模式",
+      "options": [
+        { "label": "柱状", "value": "bars" },
+        { "label": "环形", "value": "ring" }
+      ],
+      "default": "bars"
+    },
+    "gain": { "type": "slider", "label": "增益", "min": 0.5, "max": 3.0, "step": 0.05, "default": 1.2 },
+    "mirror": { "type": "checkbox", "label": "左右镜像", "default": true },
+    "soundFile": { "type": "file", "label": "提示音文件", "default": "" }
+  }
+}

@@ -4,6 +4,9 @@
 //  阅读顺序：
 //    Start → Poll（RefreshRemote/RefreshPower/RefreshFullscreen/RefreshTime
 //    → UpdateConditions → EmitState）→ SetSessionLocked / OnDisplayChanged
+//
+//  大面积遮挡检测（RefreshFullscreen）：用 EnumWindows 遍历所有顶层应用窗口（不只看前台），
+//  只要存在任意“最大化 / 覆盖整屏 / ≥85% 显示器面积”的可见应用窗口就暂停（IsCoveringAppWindow）。
 // ============================================================================
 
 #include "host/system_bus.h"
@@ -11,6 +14,7 @@
 #include "common/log.h"
 
 #include <windows.h>
+#include <dwmapi.h>
 
 #include <chrono>
 #include <cmath>
@@ -28,6 +32,97 @@ bool IsShellWindowClass(const wchar_t* className)
            wcscmp(className, L"SHELLDLL_DefView") == 0 ||
            _wcsicmp(className, L"Shell_TrayWnd") == 0 ||
            _wcsicmp(className, L"Shell_SecondaryTrayWnd") == 0;
+}
+
+// 窗口是否被 DWM 披覆（其他虚拟桌面、挂起的 UWP 应用等不可见窗口）
+bool IsWindowCloaked(HWND hwnd)
+{
+    DWORD cloaked = 0;
+    if (SUCCEEDED(DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))))
+    {
+        return cloaked != 0;
+    }
+    return false;
+}
+
+// 判断一个顶层窗口是否属于“占据屏幕大部分区域的应用窗口”（最大化 / 覆盖整屏 / ≥85% 面积）。
+// 调用方用 EnumWindows 遍历所有顶层窗口（不再只看前台窗口：大窗口被小窗口/任务栏菜单暂时
+// 盖住时桌面壁纸仍然不可见，不能因为前台变成了小窗口就恢复播放）。
+bool IsCoveringAppWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindowVisible(hwnd) || IsIconic(hwnd))
+    {
+        return false;
+    }
+    DWORD processId = 0;
+    GetWindowThreadProcessId(hwnd, &processId);
+    if (processId == GetCurrentProcessId())
+    {
+        return false;  // 我们自己的控制/宿主窗口
+    }
+    wchar_t className[64] = {};
+    if (GetClassNameW(hwnd, className, 64) == 0)
+    {
+        return false;
+    }
+    if (IsShellWindowClass(className))
+    {
+        return false;  // 桌面/任务栏等 Shell 窗口
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    // 忽略浮层：工具窗口/分层/不激活/鼠标穿透窗口（NVIDIA Overlay、WebView2 组合托管窗口、
+    // 输入法候选框、提示窗口、桌面小组件等都不是“挡住壁纸的应用窗口”）
+    const LONG_PTR kOverlayStyle = WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE |
+                                   WS_EX_TRANSPARENT;
+    if ((exStyle & kOverlayStyle) != 0)
+    {
+        return false;
+    }
+    // 1) 最大化窗口（覆盖工作区，任务栏可见）
+    if (IsZoomed(hwnd))
+    {
+        return !IsWindowCloaked(hwnd);
+    }
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!monitor)
+    {
+        return false;
+    }
+    MONITORINFO info = {};
+    info.cbSize = sizeof(info);
+    RECT windowRect = {};
+    if (!GetMonitorInfoW(monitor, &info) || !GetWindowRect(hwnd, &windowRect))
+    {
+        return false;
+    }
+    const RECT& monitorRect = info.rcMonitor;
+    // 2) 窗口矩形覆盖整块显示器（允许 1 像素误差）：全屏视频/独占或边框全屏游戏/无边框全屏应用
+    constexpr LONG kTolerance = 1;
+    const bool coversMonitor = windowRect.left <= monitorRect.left + kTolerance &&
+                               windowRect.top <= monitorRect.top + kTolerance &&
+                               windowRect.right >= monitorRect.right - kTolerance &&
+                               windowRect.bottom >= monitorRect.bottom - kTolerance;
+    if (!coversMonitor)
+    {
+        // 3) 窗口与显示器交集面积 ≥ 显示器面积 85%：手动拉大的大窗口/无最大化标志的类全屏窗口
+        RECT intersection = {};
+        if (!IntersectRect(&intersection, &windowRect, &monitorRect))
+        {
+            return false;
+        }
+        const long long monitorArea =
+            static_cast<long long>(monitorRect.right - monitorRect.left) *
+            static_cast<long long>(monitorRect.bottom - monitorRect.top);
+        const long long coveredArea =
+            static_cast<long long>(intersection.right - intersection.left) *
+            static_cast<long long>(intersection.bottom - intersection.top);
+        constexpr long long kCoverPercent = 85;
+        if (monitorArea <= 0 || coveredArea * 100 < monitorArea * kCoverPercent)
+        {
+            return false;
+        }
+    }
+    return !IsWindowCloaked(hwnd);
 }
 
 }  // namespace
@@ -202,58 +297,25 @@ bool SystemBus::RefreshPower()
 
 bool SystemBus::RefreshFullscreen()
 {
-    const bool active = IsFullscreenWindow(GetForegroundWindow());
+    // 遍历所有顶层窗口：只要存在任意“最大化/覆盖整屏/≥85% 面积”的应用窗口就暂停，
+    // 不要求它是前台窗口（后台大窗口被小窗口/菜单/任务栏暂时盖住时壁纸仍不可见）
+    bool active = false;
+    EnumWindows(
+        [](HWND hwnd, LPARAM lParam) -> BOOL {
+            if (IsCoveringAppWindow(hwnd))
+            {
+                *reinterpret_cast<bool*>(lParam) = true;
+                return FALSE;  // 找到即停
+            }
+            return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&active));
     if (state_.fullscreenAppActive == active)
     {
         return false;
     }
     state_.fullscreenAppActive = active;
     return true;
-}
-
-bool SystemBus::IsFullscreenWindow(HWND hwnd)
-{
-    if (!hwnd)
-    {
-        return false;
-    }
-    DWORD processId = 0;
-    GetWindowThreadProcessId(hwnd, &processId);
-    if (processId == GetCurrentProcessId())
-    {
-        return false;  // 我们自己的控制/宿主窗口
-    }
-    if (!IsWindowVisible(hwnd) || IsIconic(hwnd))
-    {
-        return false;
-    }
-    wchar_t className[64] = {};
-    if (GetClassNameW(hwnd, className, 64) == 0)
-    {
-        return false;
-    }
-    if (IsShellWindowClass(className))
-    {
-        return false;  // 桌面/任务栏等 Shell 窗口
-    }
-    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if (!monitor)
-    {
-        return false;
-    }
-    MONITORINFO info = {};
-    info.cbSize = sizeof(info);
-    RECT windowRect = {};
-    if (!GetMonitorInfoW(monitor, &info) || !GetWindowRect(hwnd, &windowRect))
-    {
-        return false;
-    }
-    // 窗口矩形覆盖整块显示器（允许 1 像素误差）：全屏视频/独占或边框全屏游戏/无边框全屏应用
-    constexpr LONG kTolerance = 1;
-    return windowRect.left <= info.rcMonitor.left + kTolerance &&
-           windowRect.top <= info.rcMonitor.top + kTolerance &&
-           windowRect.right >= info.rcMonitor.right - kTolerance &&
-           windowRect.bottom >= info.rcMonitor.bottom - kTolerance;
 }
 
 bool SystemBus::RefreshTime()

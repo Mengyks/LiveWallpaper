@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "lava-lamp",
+  "title": "熔岩灯",
+  "type": "web",
+  "entry": "index.html",
+  "permissions": [],
+  "properties": {
+    "palette": {
+      "type": "dropdown",
+      "label": "配色",
+      "options": [
+        { "label": "熔岩", "value": "lava" },
+        { "label": "极光", "value": "aurora" },
+        { "label": "日落", "value": "sunset" }
+      ],
+      "default": "lava"
+    },
+    "speed": { "type": "slider", "label": "流动速度", "min": 0.2, "max": 2.0, "step": 0.05, "default": 1.0 },
+    "blobSize": { "type": "slider", "label": "熔球大小", "min": 0.5, "max": 2.0, "step": 0.05, "default": 1.0 }
+  }
+}

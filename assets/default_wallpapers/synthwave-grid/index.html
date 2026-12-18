@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0316; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0, dpr = 1;
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  resize();
+  const props = { lineColor: '#ff4fd8', sunColor: '#ffb347', speed: 1.0 };
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 255, 255];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function mixRgb(a, b, t) {
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+  }
+  function rgbStr(c, alpha) {
+    return alpha === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+  function hexToRgba(hex, alpha) { return rgbStr(hexToRgb(hex), alpha); }
+  function mixHex(a, b, t) { return rgbStr(mixRgb(hexToRgb(a), hexToRgb(b), t)); }
+  let hostPaused = false;
+  function onPropsChanged() {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt * Math.max(0.05, Number(props.speed) || 1);
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+    const lineColor = props.lineColor || '#ff4fd8';
+    const sunColor = props.sunColor || '#ffb347';
+
+    const horizon = h * 0.56;
+    const cx = w * 0.5;
+
+    // 天空
+    const sky = ctx.createLinearGradient(0, 0, 0, horizon);
+    sky.addColorStop(0, '#0b0220');
+    sky.addColorStop(0.55, '#2a0a4a');
+    sky.addColorStop(1, '#7a1f6a');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, horizon);
+
+    // 星星
+    for (let i = 0; i < 80; i++) {
+      const sx = (Math.sin(i * 51.3) * 0.5 + 0.5) * w;
+      const sy = (Math.sin(i * 23.7) * 0.5 + 0.5) * horizon * 0.72;
+      ctx.globalAlpha = 0.25 + 0.5 * Math.abs(Math.sin(t * 0.7 + i));
+      ctx.fillStyle = '#ffe9ff';
+      ctx.fillRect(sx, sy, 2, 2);
+    }
+    ctx.globalAlpha = 1;
+
+    // 落日
+    const sunR = Math.min(w, h) * 0.19;
+    const sunY = horizon - sunR * 0.32;
+    const sun = ctx.createLinearGradient(0, sunY - sunR, 0, sunY + sunR);
+    sun.addColorStop(0, mixHex(sunColor, '#ffffff', 0.62));
+    sun.addColorStop(0.45, sunColor);
+    sun.addColorStop(1, mixHex(sunColor, '#ff2f7f', 0.55));
+    ctx.fillStyle = sun;
+    ctx.beginPath();
+    ctx.arc(cx, sunY, sunR, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 落日上的横向镂空条纹（越靠下越宽）
+    ctx.fillStyle = 'rgba(36, 9, 62, 0.92)';
+    const stripes = 7;
+    for (let i = 0; i < stripes; i++) {
+      const y = sunY + sunR * (0.18 + i * 0.13) + Math.sin(t * 0.6 + i) * 1.5;
+      const gap = Math.max(2, sunR * (0.025 + i * 0.012));
+      ctx.fillRect(cx - sunR - 4, y, sunR * 2 + 8, gap);
+    }
+
+    // 地面
+    const ground = ctx.createLinearGradient(0, horizon, 0, h);
+    ground.addColorStop(0, '#160622');
+    ground.addColorStop(1, '#06020c');
+    ctx.fillStyle = ground;
+    ctx.fillRect(0, horizon, w, h - horizon);
+
+    // 地平线光晕
+    const hg = ctx.createLinearGradient(0, horizon - h * 0.08, 0, horizon + h * 0.05);
+    hg.addColorStop(0, hexToRgba(lineColor, 0));
+    hg.addColorStop(0.6, hexToRgba(lineColor, 0.35));
+    hg.addColorStop(1, hexToRgba(lineColor, 0.35));
+    ctx.fillStyle = hg;
+    ctx.fillRect(0, horizon - h * 0.08, w, h * 0.13);
+    ctx.fillStyle = mixHex(lineColor, '#ffffff', 0.55);
+    ctx.fillRect(0, horizon - 1, w, 2);
+
+    // 透视网格
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, horizon, w, h - horizon);
+    ctx.clip();
+    ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.0022);
+    ctx.strokeStyle = hexToRgba(lineColor, 0.85);
+    ctx.shadowColor = lineColor;
+    ctx.shadowBlur = Math.min(w, h) * 0.012;
+
+    const vpx = cx;
+    const vpy = horizon - (h - horizon) * 0.35;
+    // 纵向线（汇聚到地平线上方一点）
+    const spread = 14;
+    for (let i = -spread; i <= spread; i++) {
+      const bx = cx + (i / spread) * w * 1.7;
+      ctx.beginPath();
+      ctx.moveTo(vpx, vpy);
+      ctx.lineTo(bx, h + 2);
+      ctx.stroke();
+    }
+    // 横向线（指数间距 + 滚动）
+    const scroll = (t * 0.9) % 1;
+    const lines = 18;
+    for (let i = 0; i < lines; i++) {
+      const f = (i + scroll) / lines;
+      const y = horizon + (h - horizon) * Math.pow(f, 2.25);
+      ctx.globalAlpha = 0.25 + 0.75 * Math.min(1, f * 2.2);
+      ctx.beginPath();
+      ctx.moveTo(0, y);
+      ctx.lineTo(w, y);
+      ctx.stroke();
+    }
+    ctx.restore();
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

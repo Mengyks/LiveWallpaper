@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "id": "aurora",
+  "title": "极光",
+  "type": "web",
+  "entry": "index.html",
+  "permissions": ["pointer"],
+  "properties": {
+    "speed": { "type": "slider", "label": "流动速度", "min": 0.2, "max": 2.0, "step": 0.05, "default": 1.0 },
+    "color1": { "type": "color", "label": "主色", "default": "#35f2b0" },
+    "color2": { "type": "color", "label": "辅色", "default": "#4d7cff" }
+  }
+}

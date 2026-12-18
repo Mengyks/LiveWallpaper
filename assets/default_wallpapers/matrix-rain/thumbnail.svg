@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270" width="480" height="270">
+  <defs>
+    <linearGradient id="fade" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#39ff88" stop-opacity="0.25"/>
+      <stop offset="1" stop-color="#39ff88" stop-opacity="1"/>
+    </linearGradient>
+  </defs>
+  <rect width="480" height="270" fill="#020604"/>
+  <g font-family="Consolas, monospace" font-size="15" text-anchor="middle">
+    <g fill="url(#fade)">
+      <text x="24" y="70">ｱ</text><text x="24" y="88">ｳ</text><text x="24" y="106">7</text>
+      <text x="66" y="120">ｶ</text><text x="66" y="138">ｷ</text><text x="66" y="156">B</text><text x="66" y="174">2</text>
+      <text x="108" y="34">ｻ</text><text x="108" y="52">ｼ</text><text x="108" y="70">F</text><text x="108" y="88">0</text>
+      <text x="150" y="96">ﾃ</text><text x="150" y="114">ﾄ</text><text x="150" y="132">9</text><text x="150" y="150">E</text><text x="150" y="168">ｱ</text>
+      <text x="192" y="52">ﾅ</text><text x="192" y="70">ﾆ</text><text x="192" y="88">1</text><text x="192" y="106">A</text>
+      <text x="234" y="88">ﾊ</text><text x="234" y="106">ﾋ</text><text x="234" y="124">6</text><text x="234" y="142">D</text><text x="234" y="160">ｳ</text><text x="234" y="178">2</text>
+      <text x="276" y="28">ﾏ</text><text x="276" y="46">ﾐ</text><text x="276" y="64">C</text><text x="276" y="82">4</text>
+      <text x="318" y="110">ﾒ</text><text x="318" y="128">ﾓ</text><text x="318" y="146">8</text><text x="318" y="164">F</text>
+      <text x="360" y="64">ﾗ</text><text x="360" y="82">ﾘ</text><text x="360" y="100">5</text><text x="360" y="118">0</text><text x="360" y="136">ｷ</text>
+      <text x="402" y="130">ﾜ</text><text x="402" y="148">ﾝ</text><text x="402" y="166">3</text><text x="402" y="184">B</text>
+      <text x="444" y="40">9</text><text x="444" y="58">E</text><text x="444" y="76">ｱ</text><text x="444" y="94">4</text>
+    </g>
+    <g fill="#d9ffe8">
+      <text x="24" y="124">0</text><text x="66" y="192">ｶ</text><text x="150" y="186">9</text>
+      <text x="192" y="124">E</text><text x="234" y="196">7</text><text x="318" y="182">0</text>
+      <text x="360" y="154">B</text><text x="402" y="202">2</text><text x="444" y="112">F</text>
+    </g>
+  </g>
+</svg>

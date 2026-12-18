@@ -26,12 +26,16 @@
 
 #include <wrl.h>
 
+#include <tlhelp32.h>
+
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <format>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace lwp::players {
 namespace {
@@ -428,6 +432,288 @@ constexpr wchar_t kKeyboardBridgeScript[] = LR"JS(
 })();
 )JS";
 
+// 音量适配脚本（所有页面注入）：接收协议 v2 `volume` 消息（{volume:0..100, muted:bool}），
+// 把音量/静音应用到页面里所有 <video>/<audio> 元素（包括之后动态添加的媒体元素）。
+// 页面的静音属性被音量控制接管：volume<=0 或 muted=true 时静音；否则按 volume/100 播放。
+constexpr wchar_t kVolumeBridgeScript[] = LR"JS(
+(() => {
+  const bridge = window.chrome && window.chrome.webview;
+  if (!bridge || window.__lwpVolumeBridgeInstalled) return;
+  window.__lwpVolumeBridgeInstalled = true;
+  const state = { volume: 100, muted: false, active: false };
+  function apply() {
+    if (!state.active) return;
+    const els = document.querySelectorAll('video, audio');
+    const vol = Math.max(0, Math.min(1, state.volume / 100));
+    const muted = state.muted || state.volume <= 0;
+    for (let i = 0; i < els.length; i++) {
+      try {
+        els[i].muted = muted;
+        els[i].volume = vol;
+      } catch (e) {}
+    }
+  }
+  bridge.addEventListener('message', (event) => {
+    const m = event.data;
+    if (!m || m.type !== 'volume') return;
+    state.volume = Number(m.volume);
+    if (!Number.isFinite(state.volume)) state.volume = 100;
+    state.volume = Math.max(0, Math.min(100, state.volume));
+    state.muted = !!m.muted;
+    state.active = true;
+    apply();
+  });
+  try {
+    const mo = new MutationObserver(apply);
+    const root = document.documentElement || document;
+    if (root) mo.observe(root, { childList: true, subtree: true });
+  } catch (e) {}
+  document.addEventListener('play', apply, true);
+  window.addEventListener('DOMContentLoaded', apply);
+})();
+)JS";
+
+// 帧率限制脚本（所有页面注入，不依赖页面配合）：
+// 背景：Canvas 动效壁纸在 rAF 里每帧整屏重绘，本机 165Hz 显示器上会以约 165fps 满速运行，
+// 实测 CPU 可达 3~6 个核心、独显接近满载。这里包装 requestAnimationFrame，把回调节流到
+// 宿主设定帧率上限（默认 30fps，0=不限）：只在需要时调度原生 rAF + 定时器（不保持高刷
+// 原生 rAF 泵），传给页面回调的仍是原生 DOMHighResTimeStamp，dt 驱动的动画速度不受影响。
+// 帧率由 host state.fpsLimit 下发（UI 设置界面可改），页面无需配合。
+constexpr wchar_t kFrameLimitScript[] = LR"JS(
+(() => {
+  if (window.__lwpFrameLimitInstalled) return;
+  window.__lwpFrameLimitInstalled = true;
+  const rafOrig = window.requestAnimationFrame ? window.requestAnimationFrame.bind(window) : null;
+  const cafOrig = window.cancelAnimationFrame ? window.cancelAnimationFrame.bind(window) : null;
+  if (!rafOrig) return;
+  const DEFAULT_FPS = 30;
+  let fpsLimit = DEFAULT_FPS;
+  let gateMs = 1000 / DEFAULT_FPS - 1;  // 允许 1ms 抖动；两次派发间隔 >= 32.33ms（约 30fps）
+  let seq = 1;
+  const pending = new Map();
+  let rafHandle = 0;
+  let timer = 0;
+  let lastDispatch = -1e9;
+  let hostPaused = false;
+  function clearTimer() { if (timer) { clearTimeout(timer); timer = 0; } }
+  function clearRaf() { if (rafHandle) { if (cafOrig) cafOrig(rafHandle); rafHandle = 0; } }
+  function setFrameLimit(fps) {
+    if (typeof fps !== 'number' || !isFinite(fps) || fps < 0) return;
+    fpsLimit = fps;
+    gateMs = fps > 0 ? Math.max(0, 1000 / fps - 1) : 0;
+    if (timer) clearTimer();
+    if (!hostPaused && pending.size > 0) scheduleWake();
+  }
+  function scheduleWake() {
+    if (hostPaused || pending.size === 0 || rafHandle || timer) return;
+    if (fpsLimit <= 0) {
+      rafHandle = rafOrig(pump);
+      return;
+    }
+    const remaining = gateMs - (performance.now() - lastDispatch);
+    if (remaining <= 0) {
+      rafHandle = rafOrig(pump);
+      return;
+    }
+    timer = setTimeout(() => {
+      timer = 0;
+      if (!hostPaused && pending.size > 0 && !rafHandle) rafHandle = rafOrig(pump);
+    }, Math.max(0, remaining - 1));
+  }
+  function pump(ts) {
+    rafHandle = 0;
+    if (hostPaused || pending.size === 0) return;
+    if (fpsLimit > 0 && ts - lastDispatch < gateMs) {
+      // 定时器唤醒后落在上一个 vsync 周期：再等一个刷新周期
+      rafHandle = rafOrig(pump);
+      return;
+    }
+    lastDispatch = ts;
+    const ids = Array.from(pending.keys());
+    for (let i = 0; i < ids.length; i++) {
+      const id = ids[i];
+      if (!pending.has(id)) continue;
+      const cb = pending.get(id);
+      pending.delete(id);
+      try { cb(ts); } catch (e) { setTimeout(() => { throw e; }, 0); }
+    }
+    if (!hostPaused && pending.size > 0) scheduleWake();
+  }
+  window.requestAnimationFrame = function(cb) {
+    if (typeof cb !== 'function') {
+      throw new TypeError('requestAnimationFrame callback must be a function');
+    }
+    const id = seq++;
+    pending.set(id, cb);
+    scheduleWake();
+    return id;
+  };
+  window.cancelAnimationFrame = function(id) {
+    pending.delete(id);
+    if (pending.size === 0) { clearTimer(); clearRaf(); }
+  };
+  // 宿主 state：paused=true 时冻结 rAF（不派发也不申请新合成帧）；fpsLimit 设置帧率上限
+  try {
+    if (window.chrome && window.chrome.webview && window.chrome.webview.addEventListener) {
+      window.chrome.webview.addEventListener('message', (event) => {
+        const m = event.data;
+        if (m && typeof m === 'object' && m.type === 'state') {
+          if (typeof m.paused === 'boolean') {
+            hostPaused = m.paused;
+            if (hostPaused) { clearTimer(); clearRaf(); }
+            else { scheduleWake(); }
+          }
+          if (typeof m.fpsLimit === 'number') setFrameLimit(m.fpsLimit);
+        }
+      });
+    }
+  } catch (e) {}
+})();
+)JS";
+
+// ---- 桌面鼠标点击穿透修复（WebView2 组合托管顶层窗口）----
+//
+// 现象：运行程序后把窗口全部最小化/显示桌面时，桌面右键菜单与图标点击/双击全部无响应。
+// 根因：CreateCoreWebView2CompositionController 会在 WebView2 浏览器进程里创建一个顶层
+//   Chrome_WidgetWin_1 窗口（WS_POPUP | WS_VISIBLE | WS_EX_LAYERED | WS_EX_NOACTIVATE |
+//   WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP，尺寸铺满显示器），用来承载 DComp visual 树。
+//   它落在 Progman/桌面图标层之上并且参与命中测试，桌面因此收不到鼠标点击。
+// 修复：给该窗口加 WS_EX_TRANSPARENT，让系统鼠标命中穿透到下面的桌面/图标层；窗口本身不隐藏，
+//   DComp 渲染（挂在宿主 overlay visual 上）不受影响。页面输入仍走 InputRouter → SendMouseInput，
+//   不依赖系统鼠标命中这个窗口（也顺带避免未授权页面通过系统点击直接收到鼠标事件）。
+// 识别：本进程直接子进程（WebView2 浏览器进程由宿主进程创建）拥有的、具有上述组合托管样式
+//   特征的顶层 Chrome_WidgetWin_1 窗口；不会误改 UI 进程（父进程不同）或其他应用的 WebView2。
+
+void CollectChildProcessIds(std::vector<DWORD>& pids)
+{
+    pids.clear();
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    PROCESSENTRY32W entry = {};
+    entry.dwSize = sizeof(entry);
+    const DWORD self = GetCurrentProcessId();
+    if (Process32FirstW(snapshot, &entry))
+    {
+        do
+        {
+            if (entry.th32ParentProcessID == self)
+            {
+                pids.push_back(entry.th32ProcessID);
+            }
+        } while (Process32NextW(snapshot, &entry));
+    }
+    CloseHandle(snapshot);
+}
+
+bool IsWebView2CompositionHostWindow(HWND hwnd)
+{
+    if (!hwnd || !IsWindowVisible(hwnd))
+    {
+        return false;
+    }
+    wchar_t className[64] = {};
+    if (GetClassNameW(hwnd, className, 64) == 0 || wcscmp(className, L"Chrome_WidgetWin_1") != 0)
+    {
+        return false;
+    }
+    const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+    if ((style & WS_CHILD) != 0)
+    {
+        return false;
+    }
+    const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    const LONG_PTR required = WS_EX_NOREDIRECTIONBITMAP | WS_EX_LAYERED | WS_EX_TOOLWINDOW |
+                              WS_EX_NOACTIVATE;
+    return (exStyle & required) == required;
+}
+
+struct ClickThroughSearch
+{
+    std::vector<DWORD> childPids;
+    std::vector<HWND> windows;
+};
+
+BOOL CALLBACK EnumWebViewHostCandidates(HWND hwnd, LPARAM lp)
+{
+    auto* search = reinterpret_cast<ClickThroughSearch*>(lp);
+    if (!IsWebView2CompositionHostWindow(hwnd))
+    {
+        return TRUE;
+    }
+    // 已穿透的跳过：看门狗周期巡检通常没有候选，不必创建进程快照
+    if ((GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TRANSPARENT) != 0)
+    {
+        return TRUE;
+    }
+    search->windows.push_back(hwnd);
+    return TRUE;
+}
+
+// 返回本次实际修改的窗口数量
+int ApplyClickThroughToWebViewWindows()
+{
+    ClickThroughSearch search;
+    EnumWindows(EnumWebViewHostCandidates, reinterpret_cast<LPARAM>(&search));
+    if (search.windows.empty())
+    {
+        return 0;
+    }
+    CollectChildProcessIds(search.childPids);
+    if (search.childPids.empty())
+    {
+        return 0;
+    }
+    int applied = 0;
+    for (HWND hwnd : search.windows)
+    {
+        if (!IsWindow(hwnd))
+        {
+            continue;
+        }
+        DWORD pid = 0;
+        GetWindowThreadProcessId(hwnd, &pid);
+        if (std::find(search.childPids.begin(), search.childPids.end(), pid) ==
+            search.childPids.end())
+        {
+            continue;  // 不是本进程创建的 WebView2 浏览器进程
+        }
+        const LONG_PTR exStyle = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        if ((exStyle & WS_EX_TRANSPARENT) != 0)
+        {
+            continue;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, exStyle | WS_EX_TRANSPARENT);
+        ++applied;
+    }
+    return applied;
+}
+
+// 暂停时是否允许隐藏页面并 TrySuspend 挂起 WebView2：
+// 仅在锁屏（桌面不可见）时使用；全屏/最大化暂停或用户/电池暂停时壁纸仍可能可见，
+// 只冻结 rAF / 调低内存目标，不隐藏页面以免露出下层桌面。
+bool AllowSuspendForPauseReasons(std::string_view reason)
+{
+    return reason.find("locked") != std::string_view::npos;
+}
+
+// 设置 WebView2 内存目标级别（Low 会在性能与内存间偏向内存；不隐藏内容）
+void SetMemoryTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL level,
+                          ICoreWebView2* webview)
+{
+    if (!webview)
+    {
+        return;
+    }
+    Microsoft::WRL::ComPtr<ICoreWebView2_19> webview19;
+    if (SUCCEEDED(webview->QueryInterface(IID_PPV_ARGS(&webview19))) && webview19)
+    {
+        webview19->put_MemoryUsageTargetLevel(level);
+    }
+}
+
 }  // namespace
 
 WebPlayer::~WebPlayer()
@@ -458,6 +744,9 @@ bool WebPlayer::Start(const core::WallpaperPackage& package)
     microphoneAllowed_ = package.HasPermission(L"microphone");
     networkAllowed_ = package.HasPermission(L"network");
     systemAudioAllowed_ = package.HasPermission(L"system-audio");
+    hasVolume_ = false;
+    volume_ = 100;
+    muted_ = false;
 
     const std::wstring userDataFolder = WebViewUserDataFolder();
 
@@ -467,7 +756,12 @@ bool WebPlayer::Start(const core::WallpaperPackage& package)
         Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     if (options)
     {
-        options->put_AdditionalBrowserArguments(L"--autoplay-policy=no-user-gesture-required");
+        // --disable-features=msSmartScreenProtection：本地虚拟主机（wallpaper.local）
+        // 也会被 SmartScreen 导航节流做在线检查，网络不可达时每次导航固定卡约 2 秒；
+        // 壁纸内容全部来自本地包，关闭该检查让页面立即显示。
+        options->put_AdditionalBrowserArguments(
+            L"--autoplay-policy=no-user-gesture-required "
+            L"--disable-features=msSmartScreenProtection");
     }
 
     envRequested_ = true;
@@ -515,6 +809,9 @@ void WebPlayer::Shutdown()
     assetDir_.clear();
     entryPage_.clear();
     paused_ = false;
+    hasVolume_ = false;
+    volume_ = 100;
+    muted_ = false;
 }
 
 // 为某台显示器登记一条记录，并在环境就绪时发起控制器创建（异步）。
@@ -779,6 +1076,12 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
                     if (success != FALSE)
                     {
                         SetEntryActive(*e, true);
+                        EnsureBrowserWindowClickThrough();
+                        if (e->ready && paused_ && AllowSuspendForPauseReasons(pauseReasons_))
+                        {
+                            // 页面已加载且当前处于遮挡暂停：隐藏并挂起 WebView2 节内存
+                            SetEntrySuspended(*e, true);
+                        }
                     }
                     else if (!e->active)
                     {
@@ -1081,6 +1384,50 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
             &securityToken);
     }
 
+    // 6b) 音量适配脚本：所有页面注入（把协议 v2 volume 消息应用到页面媒体元素）
+    {
+        const HRESULT volumeScriptHr = entry->webview->AddScriptToExecuteOnDocumentCreated(
+            kVolumeBridgeScript,
+            Microsoft::WRL::Callback<
+                ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+                [displayIndex](HRESULT result, LPCWSTR) -> HRESULT {
+                    if (FAILED(result))
+                    {
+                        log::Warn("WebView2 注入音量适配脚本失败：display={} hr=0x{:08X}",
+                                  displayIndex, static_cast<unsigned>(result));
+                    }
+                    return S_OK;
+                })
+                .Get());
+        if (FAILED(volumeScriptHr))
+        {
+            log::Warn("WebView2 注册音量适配脚本失败：display={} hr=0x{:08X}",
+                      displayIndex, static_cast<unsigned>(volumeScriptHr));
+        }
+    }
+
+    // 6c) 帧率限制脚本：所有页面注入，按 state.fpsLimit 把 rAF 动画节流（默认 30fps，抑制 165Hz 满速重绘）
+    {
+        const HRESULT limitScriptHr = entry->webview->AddScriptToExecuteOnDocumentCreated(
+            kFrameLimitScript,
+            Microsoft::WRL::Callback<
+                ICoreWebView2AddScriptToExecuteOnDocumentCreatedCompletedHandler>(
+                [displayIndex](HRESULT result, LPCWSTR) -> HRESULT {
+                    if (FAILED(result))
+                    {
+                        log::Warn("WebView2 注入帧率限制脚本失败：display={} hr=0x{:08X}",
+                                  displayIndex, static_cast<unsigned>(result));
+                    }
+                    return S_OK;
+                })
+                .Get());
+        if (FAILED(limitScriptHr))
+        {
+            log::Warn("WebView2 注册帧率限制脚本失败：display={} hr=0x{:08X}",
+                      displayIndex, static_cast<unsigned>(limitScriptHr));
+        }
+    }
+
     // 7) 键盘权限：注入适配脚本（仅把协议 v2 `key` 消息合成为 DOM KeyboardEvent；不提供额外能力）
     if (keyboardAllowed_)
     {
@@ -1114,6 +1461,9 @@ void WebPlayer::OnControllerCreated(std::size_t displayIndex,
     const HRESULT navHr = entry->webview->Navigate(url.c_str());
     log::Info("WebView2 发起导航：display={} url={} hr=0x{:08X}", displayIndex,
               WideToUtf8(url), static_cast<unsigned>(navHr));
+
+    // （10）让 WebView2 浏览器进程创建的顶层托管窗口鼠标穿透（不遮挡桌面图标/右键菜单）
+    EnsureBrowserWindowClickThrough();
 }
 
 // 宿主输入路由（Step 2）：InputRouter 把全局鼠标事件归一化为“显示器局部物理像素坐标”，
@@ -1299,6 +1649,20 @@ void WebPlayer::OnWebMessage(std::size_t displayIndex, std::string_view json)
         {
             SendSystemTo(*entry);
         }
+        if (hasVolume_)
+        {
+            SendVolumeTo(*entry);
+        }
+        if (paused_ && AllowSuspendForPauseReasons(pauseReasons_))
+        {
+            // 锁屏暂停：页面就绪并同步状态后立即挂起省内存
+            SetEntrySuspended(*entry, true);
+        }
+        else if (paused_)
+        {
+            SetMemoryTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                                 entry->webview.Get());
+        }
     }
     else if (type == "state")
     {
@@ -1328,6 +1692,8 @@ std::wstring WebPlayer::BuildStateJson() const
         }
     }
     message.Set("reasons", reasons);
+    // 帧率上限（0=不限）：注入的 rAF 脚本据此调整节流门限
+    message.Set("fpsLimit", json::Value::MakeNumber(frameLimitFps_));
     return text::Utf8ToWide(json::Serialize(message));
 }
 
@@ -1421,6 +1787,30 @@ void WebPlayer::SendPropertiesTo(DisplayEntry& entry)
     log::Info("宿主事件：display={} properties（{}）", entry.index, WideToUtf8(json));
 }
 
+// 协议 v2 volume 消息：运行时音量 0..100 + 静音
+std::wstring WebPlayer::BuildVolumeJson() const
+{
+    json::Value message = MakeProtocolMessage("volume");
+    message.Set("volume", json::Value::MakeNumber(volume_));
+    message.Set("muted", json::Value::MakeBool(muted_));
+    return text::Utf8ToWide(json::Serialize(message));
+}
+
+void WebPlayer::SendVolumeTo(DisplayEntry& entry)
+{
+    if (!entry.webview)
+    {
+        return;
+    }
+    const std::wstring json = BuildVolumeJson();
+    const HRESULT hr = entry.webview->PostWebMessageAsJson(json.c_str());
+    if (FAILED(hr))
+    {
+        log::Warn("宿主事件发送失败：display={} volume hr=0x{:08X}", entry.index,
+                  static_cast<unsigned>(hr));
+    }
+}
+
 void WebPlayer::SendSystemTo(DisplayEntry& entry)
 {
     if (!entry.webview)
@@ -1446,12 +1836,129 @@ void WebPlayer::SendSystemTo(DisplayEntry& entry)
     }
 }
 
+// 挂起/恢复单个显示器页面的 WebView2（暂停时降低内存占用）
+void WebPlayer::SetEntrySuspended(DisplayEntry& entry, bool suspend)
+{
+    if (!entry.webview)
+    {
+        return;
+    }
+    if (suspend)
+    {
+        if (entry.suspended || entry.suspendPending || !entry.ready || !entry.active)
+        {
+            return;
+        }
+        Microsoft::WRL::ComPtr<ICoreWebView2_19> webview19;
+        if (SUCCEEDED(entry.webview.As(&webview19)) && webview19)
+        {
+            webview19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        }
+        Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
+        if (FAILED(entry.webview.As(&webview3)) || !webview3)
+        {
+            return;
+        }
+        // TrySuspend 要求页面不可见：先隐藏控制器（暂停期间壁纸被遮挡，不影响观感）
+        if (entry.controller)
+        {
+            entry.controller->put_IsVisible(FALSE);
+        }
+        const std::size_t displayIndex = entry.index;
+        entry.suspendPending = true;
+        const HRESULT hr = webview3->TrySuspend(
+            Microsoft::WRL::Callback<ICoreWebView2TrySuspendCompletedHandler>(
+                [this, displayIndex](HRESULT result, BOOL succeeded) -> HRESULT {
+                    DisplayEntry* target = FindEntry(displayIndex);
+                    if (!target || !target->webview)
+                    {
+                        return S_OK;
+                    }
+                    target->suspendPending = false;
+                    if (FAILED(result) || !succeeded)
+                    {
+                        log::Warn("WebPlayer：挂起页面失败 display={} hr=0x{:08X} succeeded={}",
+                                  displayIndex, static_cast<unsigned>(result),
+                                  succeeded ? 1 : 0);
+                        if (target->controller)
+                        {
+                            target->controller->put_IsVisible(TRUE);
+                        }
+                        return S_OK;
+                    }
+                    target->suspended = true;
+                    log::Info("WebPlayer：display={} 页面已挂起（暂停时降低内存占用）",
+                              displayIndex);
+                    if (!paused_ || !AllowSuspendForPauseReasons(pauseReasons_))
+                    {
+                        // 挂起期间暂停已解除：立即恢复并重发状态
+                        SetEntrySuspended(*target, false);
+                        SendStateTo(*target);
+                    }
+                    return S_OK;
+                })
+                .Get());
+        if (FAILED(hr))
+        {
+            entry.suspendPending = false;
+            if (entry.controller)
+            {
+                entry.controller->put_IsVisible(TRUE);
+            }
+            log::Warn("WebPlayer：发起挂起页面失败 display={} hr=0x{:08X}", displayIndex,
+                      static_cast<unsigned>(hr));
+        }
+        return;
+    }
+
+    Microsoft::WRL::ComPtr<ICoreWebView2_19> webview19;
+    if (SUCCEEDED(entry.webview.As(&webview19)) && webview19)
+    {
+        webview19->put_MemoryUsageTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL);
+    }
+    if (entry.suspended)
+    {
+        Microsoft::WRL::ComPtr<ICoreWebView2_3> webview3;
+        if (SUCCEEDED(entry.webview.As(&webview3)) && webview3)
+        {
+            const HRESULT hr = webview3->Resume();
+            if (FAILED(hr))
+            {
+                log::Warn("WebPlayer：恢复页面失败 display={} hr=0x{:08X}", entry.index,
+                          static_cast<unsigned>(hr));
+            }
+            else
+            {
+                log::Info("WebPlayer：display={} 页面已恢复（解除暂停）", entry.index);
+            }
+        }
+        entry.suspended = false;
+    }
+    if (entry.controller)
+    {
+        entry.controller->put_IsVisible(TRUE);
+    }
+}
+
 // 切换暂停状态：保存到 paused_ 与 pauseReasons_，并广播给所有已 ready 的页面。
 // 未 ready 的页面在 ready 回调里会自动收到当前状态，不会漏发。
+// 暂停时额外挂起 WebView2（TrySuspend + 低内存目标）以释放渲染/脚本内存，恢复时先 Resume 再广播。
 void WebPlayer::SetPaused(bool paused, std::string_view reason)
 {
     paused_ = paused;
     pauseReasons_ = paused ? std::string(reason) : std::string();
+    const bool canSuspend = paused_ && AllowSuspendForPauseReasons(pauseReasons_);
+    if (!canSuspend)
+    {
+        // 解除暂停，或暂停原因变为壁纸可见（如仅用户暂停/电池）：恢复显示并取消挂起
+        for (auto& entry : entries_)
+        {
+            if (entry->webview)
+            {
+                SetEntrySuspended(*entry, false);
+            }
+        }
+    }
     std::size_t sent = 0;
     for (auto& entry : entries_)
     {
@@ -1461,8 +1968,57 @@ void WebPlayer::SetPaused(bool paused, std::string_view reason)
             ++sent;
         }
     }
+    if (canSuspend)
+    {
+        for (auto& entry : entries_)
+        {
+            if (entry->webview && entry->ready)
+            {
+                SetEntrySuspended(*entry, true);
+            }
+        }
+    }
+    else if (paused_)
+    {
+        // 壁纸仍可能可见（全屏/最大化/用户/电池暂停）：只把内存目标降为 Low，不隐藏内容
+        for (auto& entry : entries_)
+        {
+            if (entry->webview)
+            {
+                SetMemoryTargetLevel(COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW,
+                                     entry->webview.Get());
+            }
+        }
+    }
     log::Info("WebPlayer 暂停状态：paused={}（原因：{}），通知 {} 个就绪页面", paused_,
               reason.empty() ? std::string_view("无") : reason, sent);
+}
+
+// 帧率上限：保存后通过 state.fpsLimit 通知已就绪页面（未 ready 页面 ready 时自动同步）
+void WebPlayer::SetFrameLimit(int fps)
+{
+    if (!(fps == 0 || (fps >= 5 && fps <= 240)))
+    {
+        log::Warn("WebPlayer 忽略非法帧率上限：{}", fps);
+        return;
+    }
+    const bool changed = frameLimitFps_ != fps;
+    frameLimitFps_ = fps;
+    if (!changed)
+    {
+        return;
+    }
+    std::size_t sent = 0;
+    for (auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            SendStateTo(*entry);
+            ++sent;
+        }
+    }
+    const std::string desc = fps > 0 ? std::to_string(fps) + " fps" : std::string("不限");
+    log::Info("WebPlayer 帧率上限设置：{}，通知 {} 个就绪页面", desc, sent);
 }
 
 // Step 3 宿主服务事件：属性值变化（初始化时 App 也会调用一次）
@@ -1480,6 +2036,31 @@ void WebPlayer::OnPropertiesChanged(const core::PropertyValues& values)
         }
     }
     log::Info("宿主事件：properties 已更新（{} 项），通知 {} 个就绪页面", values.size(), sent);
+}
+
+// 运行时音量/静音：保存后广播给已 ready 页面；未 ready 页面在 ready 时补发。
+void WebPlayer::SetVolume(int volume, bool muted)
+{
+    volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
+    const bool changed = !hasVolume_ || volume_ != volume || muted_ != muted;
+    hasVolume_ = true;
+    volume_ = volume;
+    muted_ = muted;
+    if (!changed)
+    {
+        return;
+    }
+    std::size_t sent = 0;
+    for (auto& entry : entries_)
+    {
+        if (entry->ready)
+        {
+            SendVolumeTo(*entry);
+            ++sent;
+        }
+    }
+    log::Info("WebPlayer 音量设置：volume={} muted={}，通知 {} 个就绪页面", volume_, muted_,
+              sent);
 }
 
 // Step 3 宿主服务事件：音频频谱帧（约 30Hz）。
@@ -1556,6 +2137,38 @@ void WebPlayer::OnSystemState(const core::SystemState& state)
     }
 }
 
+// App 看门狗巡检（每 500ms）：兜底确保 WebView2 组合托管窗口保持鼠标穿透
+void WebPlayer::OnWatchdog()
+{
+    EnsureBrowserWindowClickThrough();
+}
+
+// 给 WebView2 浏览器进程创建的顶层组合托管窗口加 WS_EX_TRANSPARENT（见上方说明）。
+// 已处理过的窗口不会再匹配候选，空闲巡检不产生进程快照开销。
+void WebPlayer::EnsureBrowserWindowClickThrough()
+{
+    const int applied = ApplyClickThroughToWebViewWindows();
+    if (applied <= 0)
+    {
+        return;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (!clickThroughLogged_)
+    {
+        clickThroughLogged_ = true;
+        lastClickThroughLogTick_ = now;
+        log::Info("WebView2 组合托管窗口已设置鼠标穿透（WS_EX_TRANSPARENT，{} 个窗口）："
+                  "避免全屏窗口盖住桌面导致右键/图标点击失效",
+                  applied);
+    }
+    else if (now - lastClickThroughLogTick_ >= 5000)
+    {
+        lastClickThroughLogTick_ = now;
+        log::Info("已重新为 {} 个 WebView2 组合托管窗口设置鼠标穿透（WS_EX_TRANSPARENT）",
+                  applied);
+    }
+}
+
 void WebPlayer::SetEntryActive(DisplayEntry& entry, bool active)
 {
     if (entry.active == active)
@@ -1617,6 +2230,8 @@ void WebPlayer::CloseEntry(DisplayEntry& entry)
     entry.controllerRequested = false;
     entry.active = false;
     entry.ready = false;
+    entry.suspended = false;
+    entry.suspendPending = false;
     entry.webMessageToken = {};
     entry.cursorToken = {};
     entry.inputFailLogged = false;

@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "matrix-rain",
+  "title": "代码雨",
+  "type": "web",
+  "entry": "index.html",
+  "thumbnail": "thumbnail.svg",
+  "permissions": ["keyboard"],
+  "properties": {
+    "color": { "type": "color", "label": "字符颜色", "default": "#39ff88" },
+    "speed": { "type": "slider", "label": "下落速度", "min": 0.2, "max": 2.5, "step": 0.05, "default": 1.0 },
+    "fontSize": { "type": "slider", "label": "字号", "min": 10, "max": 24, "step": 1, "default": 16 }
+  }
+}

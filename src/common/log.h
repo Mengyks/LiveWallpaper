@@ -19,6 +19,7 @@
 #pragma once
 
 #include <format>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -34,6 +35,19 @@ enum class Level
 
 // 初始化日志：创建 %LOCALAPPDATA%\LiveWallpaper\logs\app.log，超过 1 MiB 时轮转为 app.old.log
 void Init();
+
+// 同 Init，但把日志目录的应用名换成 appFolder（如 L"MSLiveWallpaper" →
+// %LOCALAPPDATA%\MSLiveWallpaper\logs\app.log）。给独立 UI 进程用，避免和核心服务日志混在一起。
+void InitForApp(std::wstring_view appFolder);
+
+// 同 InitForApp，但日志文件名可指定（如 L"player.log"）。播放器子进程用独立文件，
+// 避免多个进程同时写 app.log 交错。
+void InitForAppFile(std::wstring_view appFolder, std::wstring_view fileName);
+
+// 日志旁路接收器（可选）：每条日志写出时同时回调（不改变文件写入）。
+// 播放器子进程用它把日志经 IPC 转发给核心，统一写入核心日志便于排查。
+using Sink = std::function<void(Level, std::string_view)>;
+void SetSink(Sink sink);
 
 // 关闭日志（进程退出前调用），会 flush 并关闭文件
 void Shutdown();

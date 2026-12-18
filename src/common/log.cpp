@@ -24,6 +24,7 @@ std::mutex g_mutex;
 std::ofstream g_file;
 std::wstring g_path;
 bool g_ready = false;
+Sink g_sink;
 
 // 把枚举级别转成日志里的短标签
 const char* LevelTag(Level level)
@@ -61,26 +62,44 @@ std::string WideToUtf8(std::wstring_view text)
 }
 
 // 计算日志目录：
-//   首选 %LOCALAPPDATA%\LiveWallpaper\logs（每个用户独立，不需要管理员权限；不入库）
+//   首选 %LOCALAPPDATA%\<appFolder>\logs（每个用户独立，不需要管理员权限；不入库）
 //   拿不到环境变量时退回系统临时目录
-std::filesystem::path LogDirectory()
+std::filesystem::path LogDirectory(std::wstring_view appFolder)
 {
     wchar_t buf[MAX_PATH];
     const DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", buf, MAX_PATH);
     if (n > 0 && n < MAX_PATH)
     {
-        return std::filesystem::path(buf) / L"LiveWallpaper" / L"logs";
+        return std::filesystem::path(buf) / appFolder / L"logs";
     }
 
     wchar_t tmp[MAX_PATH];
     const DWORD m = GetTempPathW(MAX_PATH, tmp);
-    return std::filesystem::path(m > 0 ? tmp : L".") / L"LiveWallpaper" / L"logs";
+    return std::filesystem::path(m > 0 ? tmp : L".") / appFolder / L"logs";
 }
 
 }  // namespace
 
 void Init()
 {
+    InitForApp(L"LiveWallpaper");
+}
+
+void InitForApp(std::wstring_view appFolder)
+{
+    InitForAppFile(appFolder, L"app.log");
+}
+
+void InitForAppFile(std::wstring_view appFolder, std::wstring_view fileName)
+{
+    if (appFolder.empty())
+    {
+        appFolder = L"LiveWallpaper";
+    }
+    if (fileName.empty())
+    {
+        fileName = L"app.log";
+    }
     std::wstring pathText;
     {
         std::lock_guard<std::mutex> lock(g_mutex);
@@ -90,17 +109,19 @@ void Init()
         }
 
         // 1) 创建日志目录（已存在则什么也不做）
-        const std::filesystem::path dir = LogDirectory();
+        const std::filesystem::path dir = LogDirectory(appFolder);
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
 
-        // 2) 简单轮转：当前日志超过 1 MiB 就改名成 app.old.log，重新开新文件
-        const std::filesystem::path path = dir / L"app.log";
+        // 2) 简单轮转：当前日志超过 1 MiB 就改名成 <名称>.old.<扩展名>（app.log → app.old.log）
+        const std::filesystem::path filePath(fileName);
+        const std::filesystem::path path = dir / filePath;
+        const std::filesystem::path old = dir / (filePath.stem().wstring() + L".old" +
+                                                 filePath.extension().wstring());
         std::error_code sizeEc;
         const auto size = std::filesystem::file_size(path, sizeEc);
         if (!sizeEc && size > 1024 * 1024)
         {
-            const std::filesystem::path old = dir / L"app.old.log";
             std::filesystem::remove(old, ec);
             std::filesystem::rename(path, old, ec);
         }
@@ -115,6 +136,12 @@ void Init()
     // 注意：Info() 会再次进入 Write() 拿同一把锁，所以必须在释放锁之后再调用，
     // 否则非递归 mutex 会死锁。
     Info("日志已启动：{}", WideToUtf8(pathText));
+}
+
+void SetSink(Sink sink)
+{
+    std::lock_guard<std::mutex> lock(g_mutex);
+    g_sink = std::move(sink);
 }
 
 void Shutdown()
@@ -135,26 +162,39 @@ const std::wstring& FilePath()
 
 void Write(Level level, std::string_view message)
 {
-    std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_ready || !g_file.is_open())
+    Sink sink;
     {
-        return;  // 未初始化或打开失败：静默丢弃，不影响主程序
+        std::lock_guard<std::mutex> lock(g_mutex);
+        if (g_ready && g_file.is_open())
+        {
+            // 本地时间戳：YYYY-MM-DD HH:MM:SS.mmm
+            SYSTEMTIME st = {};
+            GetLocalTime(&st);
+            char ts[32];
+            std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
+                          static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
+                          static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
+                          static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
+                          static_cast<unsigned>(st.wMilliseconds));
+
+            // 一行格式：[时间] [级别] 内容\r\n
+            // 每行写完立即 flush：日志量小，换来崩溃时也能看到最后现场
+            g_file << ts << " [" << LevelTag(level) << "] " << message << "\r\n";
+            g_file.flush();
+        }
+        sink = g_sink;
     }
-
-    // 本地时间戳：YYYY-MM-DD HH:MM:SS.mmm
-    SYSTEMTIME st = {};
-    GetLocalTime(&st);
-    char ts[32];
-    std::snprintf(ts, sizeof(ts), "%04u-%02u-%02u %02u:%02u:%02u.%03u",
-                  static_cast<unsigned>(st.wYear), static_cast<unsigned>(st.wMonth),
-                  static_cast<unsigned>(st.wDay), static_cast<unsigned>(st.wHour),
-                  static_cast<unsigned>(st.wMinute), static_cast<unsigned>(st.wSecond),
-                  static_cast<unsigned>(st.wMilliseconds));
-
-    // 一行格式：[时间] [级别] 内容\r\n
-    // 每行写完立即 flush：日志量小，换来崩溃时也能看到最后现场
-    g_file << ts << " [" << LevelTag(level) << "] " << message << "\r\n";
-    g_file.flush();
+    // 旁路接收器在锁外调用，避免回调里再次写日志造成死锁
+    if (sink)
+    {
+        try
+        {
+            sink(level, message);
+        }
+        catch (...)
+        {
+        }
+    }
 }
 
 }  // namespace lwp::log

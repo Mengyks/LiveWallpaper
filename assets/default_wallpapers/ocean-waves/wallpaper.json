@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "id": "ocean-waves",
+  "title": "深海波浪",
+  "type": "web",
+  "entry": "index.html",
+  "thumbnail": "thumbnail.svg",
+  "permissions": [],
+  "properties": {
+    "color": { "type": "color", "label": "主色调", "default": "#2f7cff" },
+    "layers": { "type": "slider", "label": "波浪层数", "min": 2, "max": 7, "step": 1, "default": 5 },
+    "speed": { "type": "slider", "label": "流动速度", "min": 0.2, "max": 2.0, "step": 0.05, "default": 1.0 }
+  }
+}

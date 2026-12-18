@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 480 270" width="480" height="270">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="35%" r="80%">
+      <stop offset="0" stop-color="#1a0b2e"/>
+      <stop offset="0.55" stop-color="#0a0614"/>
+      <stop offset="1" stop-color="#04020a"/>
+    </radialGradient>
+    <filter id="glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="4" result="b"/>
+      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+  </defs>
+  <rect width="480" height="270" fill="url(#bg)"/>
+  <g opacity="0.12" stroke="#ff4fd8" stroke-width="1">
+    <path d="M0 45h480M0 90h480M0 135h480M0 180h480M0 225h480M60 0v270M120 0v270M180 0v270M240 0v270M300 0v270M360 0v270M420 0v270"/>
+  </g>
+  <text x="240" y="150" text-anchor="middle" font-family="Consolas, monospace" font-weight="700" font-size="74" fill="#ffe6fa" filter="url(#glow)" letter-spacing="6">21:47:08</text>
+  <text x="240" y="190" text-anchor="middle" font-family="Consolas, monospace" font-size="16" fill="#ff9be9" letter-spacing="6">2026.12.17 · THU</text>
+  <rect x="110" y="214" width="260" height="2" fill="#ff4fd8"/>
+</svg>

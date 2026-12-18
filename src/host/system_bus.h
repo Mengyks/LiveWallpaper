@@ -4,7 +4,7 @@
 //  职责（全部在本进程主线程、无独立线程）：
 //    1) 采集：时间（本地时间/UTC 偏移）、电源/电池（GetSystemPowerStatus）、
 //       显示/DPI（主显示器物理像素 + GetDpiForSystem）、远程桌面（SM_REMOTESESSION）、
-//       全屏/前台应用检测（GetForegroundWindow 窗口矩形覆盖整块显示器）、会话锁屏（WTS）；
+//       全屏/大面积遮挡检测（遍历顶层窗口：最大化 / 覆盖整块显示器 / ≥85% 面积）、会话锁屏（WTS）；
 //    2) 自动暂停条件：把 Fullscreen / Battery / Locked / RemoteSession 变化通过
 //       onCondition 回调交给 App → PauseState 聚合（任一原因存在即暂停）；
 //    3) 协议 v2 system 事件数据源：约 1Hz（本地秒变化）或任何字段变化时通过
@@ -13,10 +13,15 @@
 //  调用方式：App 看门狗每 500ms 调 Poll()；收到 WM_WTSSESSION_CHANGE 锁屏/解锁调
 //  SetSessionLocked()；收到 WM_DISPLAYCHANGE 重建后调 OnDisplayChanged()。
 //
-//  全屏检测规则：前台窗口（非本进程、非桌面/任务栏、可见、未最小化）的窗口矩形
-//  覆盖其所在显示器整块区域（允许 1 像素误差）即视为全屏应用（覆盖无边框游戏/全屏视频）。
-//  普通最大化窗口只覆盖工作区（不含任务栏），不会触发暂停；仅检查前台窗口，
-//  后台置顶全屏窗口不覆盖的场景暂不处理（列入已知问题）。
+//  “大面积遮挡”自动暂停规则（统一计入 Fullscreen 原因，协议 state.reasons 仍为 "fullscreen"）：
+//  遍历所有可见顶层应用窗口（不只看前台窗口：大窗口被小窗口/菜单/任务栏暂时盖住时壁纸仍不可见），
+//  任一窗口满足以下条件即暂停：
+//    1) 被最大化（IsZoomed，覆盖工作区，任务栏可见）；
+//    2) 窗口矩形覆盖整块显示器（±1 像素）：全屏视频/独占或边框全屏游戏/无边框全屏；
+//    3) 窗口与所在显示器交集面积 ≥ 显示器面积 85%：手动拉大的大窗口/类全屏应用。
+//  排除：本进程窗口、Shell 窗口（桌面/任务栏）、最小化窗口、DWM 披覆窗口（其他虚拟桌面/挂起
+//  UWP）、以及工具/分层/不激活/穿透浮层（NVIDIA Overlay、WebView2 组合托管窗口、输入法等）。
+//  多屏/跨屏窗口暂按“任一窗口覆盖任一显示器即全局暂停”处理（本机单屏，列入已知问题）。
 //
 //  测试开关：环境变量 LWP_TEST_ON_BATTERY=1 模拟电池供电（仅用于验证暂停原因聚合，
 //  不改变真实电源状态）。
@@ -64,12 +69,11 @@ public:
 private:
     bool RefreshPower();        // 电源/电池；返回是否变化
     bool RefreshRemote();       // 远程桌面；返回是否变化
-    bool RefreshFullscreen();   // 前台全屏应用；返回是否变化
+    bool RefreshFullscreen();   // 是否存在最大化/大面积遮挡的应用窗口；返回是否变化
     bool RefreshTime();         // 本地时间/UTC；返回本地秒是否变化（触发 1Hz 快照）
     bool RefreshDisplay();      // 显示器/DPI；返回是否变化
     void UpdateConditions();    // 对比条件缓存，变化则回调 onCondition
     void EmitState();           // 回调 onState 当前快照
-    static bool IsFullscreenWindow(HWND hwnd);
 
     ConditionCallback onCondition_;
     StateCallback onState_;

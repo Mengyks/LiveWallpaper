@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "neon-clock",
+  "title": "霓虹时钟",
+  "type": "web",
+  "entry": "index.html",
+  "thumbnail": "thumbnail.svg",
+  "permissions": [],
+  "properties": {
+    "color": { "type": "color", "label": "霓虹颜色", "default": "#ff4fd8" },
+    "showSeconds": { "type": "checkbox", "label": "显示秒", "default": true },
+    "hour12": { "type": "checkbox", "label": "12 小时制", "default": false },
+    "subtitle": { "type": "text", "label": "底部文字", "default": "MSLIVEWALLPAPER · NEON CLOCK" }
+  }
+}

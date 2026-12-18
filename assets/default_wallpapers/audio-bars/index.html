@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #07060d; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0;
+  const BANDS = 128;
+  const target = new Float32Array(BANDS);
+  const shown = new Float32Array(BANDS);
+  let lastAudioAt = -1e9;
+  const props = { color: '#ffb454', mode: 'bars', gain: 1.2, mirror: true };
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 255, 255];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function mixRgb(a, b, t) {
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+  }
+  function rgbStr(c, alpha) {
+    return alpha === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+  function hexToRgba(hex, alpha) { return rgbStr(hexToRgb(hex), alpha); }
+  function mixHex(a, b, t) { return rgbStr(mixRgb(hexToRgb(a), hexToRgb(b), t)); }
+  let hostPaused = false;
+  function onPropsChanged() {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+  // 协议 v2：连接宿主音频频谱（需要 manifest 的 system-audio 权限），同时接收属性与暂停状态
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'audio' && Array.isArray(m.bands)) {
+          for (let i = 0; i < BANDS; i++) target[i] = Number(m.bands[i]) || 0;
+          lastAudioAt = performance.now();
+        } else if (m.type === 'properties') {
+          applyHostProps(m.values);
+        } else if (m.type === 'state') {
+          hostPaused = !!m.paused;
+        }
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) {
+      requestAnimationFrame(frame);
+      return;
+    }
+    t += dt;
+    if (w < 2 || h < 2) {
+      resize();
+      requestAnimationFrame(frame);
+      return;
+    }
+
+    const base = hexToRgb(props.color || '#ffb454');
+    const hot = mixRgb(base, [255, 255, 255], 0.5);
+    const dark = mixRgb(base, [30, 10, 40], 0.6);
+    const gain = Math.max(0.1, Number(props.gain) || 1.2);
+    const mode = props.mode === 'ring' ? 'ring' : 'bars';
+    const mirrored = props.mirror !== false;
+
+    const audioLive = now - lastAudioAt < 1500;
+    for (let i = 0; i < BANDS; i++) {
+      const idle = 0.05 + 0.05 * (0.5 + 0.5 * Math.sin(t * 1.6 + i * 0.22)) * (0.5 + 0.5 * Math.sin(i * 0.05 - t * 0.7));
+      const goal = audioLive ? target[i] : idle;
+      shown[i] += (goal - shown[i]) * Math.min(1, dt * 12);
+    }
+
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#05040a');
+    bg.addColorStop(0.55, '#0c0a1c');
+    bg.addColorStop(1, '#07060d');
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 背景光晕
+    const glow = ctx.createRadialGradient(w / 2, h * 0.55, 0, w / 2, h * 0.55, Math.max(w, h) * 0.6);
+    glow.addColorStop(0, rgbStr(base, 0.1));
+    glow.addColorStop(0.5, 'rgba(120,70,255,0.05)');
+    glow.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+
+    // 柱状模式：64 根柱子（可左右镜像；gain 调整幅度；color 调整配色）
+    ctx.globalCompositeOperation = 'lighter';
+    if (mode === 'bars') {
+      const barCount = 64;
+      const gap = Math.max(2, Math.round(w * 0.004));
+      const totalW = w * 0.82;
+      const barW = Math.max(2, (totalW - gap * (barCount - 1)) / barCount);
+      const baseY = h * 0.88;
+      const maxH = h * 0.62;
+      for (let b = 0; b < barCount; b++) {
+        const src = Math.min(BANDS - 2, (mirrored ? (b < 32 ? b : 62 - b) : b) * 2);
+        const v = Math.min(1, (shown[src] + shown[src + 1]) * 0.5 * 1.25 * gain);
+        const bh = Math.max(3, v * maxH);
+        const x = (w - totalW) / 2 + b * (barW + gap);
+        const g = ctx.createLinearGradient(0, baseY - bh, 0, baseY);
+        g.addColorStop(0, rgbStr(hot, 1));
+        g.addColorStop(0.45, rgbStr(base, 1));
+        g.addColorStop(1, rgbStr(dark, 0.35));
+        ctx.fillStyle = g;
+        ctx.globalAlpha = 0.9;
+        ctx.fillRect(x, baseY - bh, barW, bh);
+        ctx.globalAlpha = 1;
+        ctx.fillStyle = rgbStr(hot, 1);
+        ctx.fillRect(x, baseY - bh - 2, barW, 2);
+      }
+    }
+
+    if (mode === 'ring') {
+      const cx = w / 2;
+      const cy = h * 0.5;
+      const radius = Math.min(w, h) * 0.27;
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = rgbStr(base, 0.35);
+      ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.002);
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.stroke();
+      const segs = 64;
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2 + t * 0.08;
+        const src = Math.min(BANDS - 2, (i < 32 ? i : 62 - i) * 2);
+        const v = Math.min(1, (shown[src] + shown[src + 1]) * 0.5 * 1.4 * gain);
+        const len = radius * (0.08 + v * 0.36);
+        ctx.strokeStyle = rgbStr(i % 2 === 0 ? hot : base, 0.62);
+        ctx.lineWidth = Math.max(1, radius * 0.022);
+        ctx.beginPath();
+        ctx.moveTo(cx + Math.cos(a) * radius, cy + Math.sin(a) * radius);
+        ctx.lineTo(cx + Math.cos(a) * (radius + len), cy + Math.sin(a) * (radius + len));
+        ctx.stroke();
+      }
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

@@ -51,10 +51,11 @@
 //  4. 壁纸包与播放器选择（Step 1）
 //  ---------------------------------------------------------------------------
 //    - 入口路径优先级：--wallpaper <path> / --wallpaper=<path> > LWP_WALLPAPER >
-//      <exe目录>\assets\wallpapers\demo-video
-//    - WallpaperPackage 读取 wallpaper.json 并校验；旧用法（单 HTML/视频/无清单目录）
+//      <exe目录>\assets\default_wallpapers\demo-video
+//    - WallpaperPackage 读取 wallpaper.json 并校验；旧用法（单 HTML/视频/图片/动图/无清单目录）
 //      自动推断为临时包。
-//    - PlayerRegistry 按包 type 创建播放器：web → WebPlayer，video → VideoPlayer。
+//    - PlayerRegistry 按包 type 创建播放器：web → WebPlayer，video/gif → VideoPlayer，
+//      image → PicturePlayer（IDesktopWallpaper 系统壁纸）。
 //    - 包缺失/校验失败/类型不支持/播放器启动失败：日志写明原因，回退演示动画。
 //
 //  ---------------------------------------------------------------------------
@@ -96,6 +97,7 @@
 
 #include "core/app.h"
 
+#include "common/json.h"
 #include "common/log.h"
 #include "common/text.h"
 #include "core/pause_state.h"
@@ -107,14 +109,19 @@
 #include "host/render_host.h"
 #include "host/system_bus.h"
 #include "players/player.h"
-#include "players/player_registry.h"
+#include "players/remote_player.h"
 
 #include <wtsapi32.h>  // WTSRegisterSessionNotification / WM_WTSSESSION_CHANGE
 
+#include <algorithm>
+#include <atomic>
+#include <cmath>
 #include <filesystem>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace lwp::core {
@@ -126,6 +133,10 @@ constexpr wchar_t kCtrlWindowTitle[] = L"LiveWallpaperController";  // 控制窗
 // 定时器 ID（同一个窗口的多个 WM_TIMER 用 wParam 区分）
 constexpr UINT_PTR kTimerRender = 1;    // 16ms：演示动画渲染
 constexpr UINT_PTR kTimerWatchdog = 2;  // 500ms：巡检/修复/重试
+
+// 受管模式 IPC（stdin/stdout JSON 行）：IPC 读取线程通过这两个消息把事件投递回 UI 线程
+constexpr UINT kMsgIpcLine = WM_APP + 10;    // lParam = new std::string(一行 JSON 命令)
+constexpr UINT kMsgIpcClosed = WM_APP + 11;  // 标准输入关闭（UI 进程退出）
 
 // 热键 ID（WM_HOTKEY 的 wParam）
 constexpr UINT kHotkeyQuit = 1;         // Ctrl+Alt+Q 退出
@@ -159,7 +170,7 @@ std::string PathToUtf8(const std::filesystem::path& path)
 class App
 {
 public:
-    explicit App(HINSTANCE instance);
+    explicit App(HINSTANCE instance, bool managed = false);
     ~App();
 
     App(const App&) = delete;
@@ -175,6 +186,27 @@ private:
     bool CreateCtrlWindow();
     void OnCtrlDestroy(HWND hwnd);
     void StartPlayer();
+
+    // ---- 壁纸安装/运行时切换与外部控制（受管模式 IPC）----
+    // 校验并安装壁纸包（先校验新包，失败保留旧壁纸；成功后停旧播放器/服务、建新播放器、
+    // 初始化属性存储并可应用 override、恢复音量/暂停状态；rebuild=true 时重新挂载桌面）
+    bool InstallWallpaper(const std::filesystem::path& input, const json::Value* propertyOverrides,
+                          bool rebuild, std::string& error);
+    void ApplyPropertyOverrides(const json::Value& overrides);
+    void ApplyVolumeState(int volume, bool muted, std::string_view trigger);
+    void ApplyVolumeFromIpc(const json::Value* volumeValue, const json::Value* mutedValue);
+    bool SamePackagePath(const std::filesystem::path& a, const std::filesystem::path& b) const;
+
+    // 受管模式 IPC：stdin 读取线程 + stdout 事件行
+    void StartIpc();
+    void StopIpc();
+    void IpcReaderMain();
+    void OnIpcCommand(std::string_view line);
+    void HandleIpcApplyWallpaper(const json::Value& doc);
+    void SendIpcEvent(const json::Value& event);
+    void SendIpcStatus();
+    void SendIpcError(std::string_view context, std::string_view message);
+    json::Value BuildStatusJson() const;
 
     bool RebuildDesktop();        // 卸载旧的 → 重新探测/挂载 → 绑定渲染与播放器
     void TeardownDesktop();       // 反序卸载：Player → RenderHost → DesktopLayer
@@ -211,6 +243,19 @@ private:
     bool lastAppliedPaused_ = false;  // 上次下发给播放器的聚合暂停状态（避免重复下发）
     std::string lastAppliedReasons_;  // 上次下发给播放器的暂停原因
 
+    // 受管模式（MSLiveWallpaper UI 启动）与运行时音量控制
+    bool managed_ = false;
+    HANDLE ipcIn_ = nullptr;
+    HANDLE ipcOut_ = nullptr;
+    std::thread ipcThread_;
+    std::atomic<bool> ipcStop_{false};
+    std::mutex ipcWriteMutex_;
+    bool ipcStarted_ = false;
+    bool volumeControlled_ = false;   // 外部（UI）是否已接管音量/静音
+    int volume_ = 100;                // 运行时音量 0..100
+    bool muted_ = false;              // 运行时静音
+    int fpsLimit_ = 30;               // Web 壁纸动画帧率上限（0=不限；由 UI IPC setFpsLimit 设置）
+
     UINT taskbarCreatedMsg_ = 0;     // RegisterWindowMessage(L"TaskbarCreated") 的返回值
     bool sessionNotifyRegistered_ = false;  // WTS 会话通知是否注册成功
     bool graphicsReady_ = false;     // 图形设备当前是否可用
@@ -221,8 +266,9 @@ private:
 // 构造时给 DesktopLayer 注入“外部销毁回调”：Explorer 重启等情况下宿主窗口被系统销毁，
 // DesktopLayer 会回调到这里，让我们及时释放 WebView2/DComp 资源。
 // 注意：当前所有窗口消息都在主线程，回调期间不会有其他线程访问这些成员。
-App::App(HINSTANCE instance)
+App::App(HINSTANCE instance, bool managed)
     : instance_(instance),
+      managed_(managed),
       layer_(instance, [this](HWND hwnd) { OnHostWindowDestroyed(hwnd); })
 {
 }
@@ -230,6 +276,7 @@ App::App(HINSTANCE instance)
 App::~App()
 {
     // 兜底清理；正常退出路径在 Run() 末尾已经清理过，这里重复调用是幂等的
+    StopIpc();
     inputRouter_.Stop();
     systemBus_.Stop();
     audioBus_.Stop();
@@ -290,20 +337,17 @@ int App::Run()
     // TaskbarCreated 是 Shell 注册的广播消息，必须在运行时取 ID（不是固定值）
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
+    // ---- 第 4a 步：受管模式 IPC（stdin/stdout JSON 行；MSLiveWallpaper 启动时）----
+    if (managed_)
+    {
+        StartIpc();
+    }
+
     // ---- 第 4b 步：鼠标输入路由（RawInput 鼠标 → WM_INPUT 投递到控制窗口）----
     // 失败不致命：壁纸照常显示，只是没有鼠标交互（InputRouter 内部已写日志）
     inputRouter_.Start(ctrl_);
 
-    // ---- 第 4b-2 步：Step 4 权限模型 —— 仅当壁纸包声明 keyboard 权限时启用键盘捕获 ----
-    // 默认关闭（不注册 RawInput 键盘设备）；启用后也只在桌面激活时转发，且不记录按键内容
-    if (hasPackage_ && package_.HasPermission(L"keyboard"))
-    {
-        inputRouter_.SetKeyboardEnabled(true);
-    }
-    else
-    {
-        log::Info("键盘输入未启用（壁纸包未声明 keyboard 权限，默认拒绝）");
-    }
+    // ---- 第 4b-2 步：键盘捕获 / 音频采集由 InstallWallpaper 按当前包权限配置 ----
 
     // ---- 第 4c 步：系统状态总线（自动暂停条件 + 协议 v2 system 数据源）----
     // 立即采集一次：初始成立的条件（如电池供电/全屏前台）会触发暂停；之后 500ms Poll 一次
@@ -312,33 +356,27 @@ int App::Run()
         [this](const core::SystemState& state) { OnSystemState(state); });
     systemBusStarted_ = true;
 
-    // ---- 第 4d 步：音频频谱总线（仅当壁纸包声明 system-audio 权限时启动）----
-    if (hasPackage_ && package_.HasPermission(L"system-audio"))
+    // ---- 第 5 步：全局热键 ----
+    // 受管模式下由 UI 进程（MSLiveWallpaper）注册热键并经 IPC 控制，核心不重复注册；
+    // 独立运行时保持原有 Ctrl+Alt+Q/R/P 热键（被占用只记警告不致命）
+    if (managed_)
     {
-        audioEnabled_ = audioBus_.Start();
-        if (!audioEnabled_)
-        {
-            log::Warn("AudioBus 启动失败，音频可视化不可用");
-        }
+        log::Info("受管模式：核心热键由 MSLiveWallpaper UI 处理，本进程不注册 Ctrl+Alt+Q/R/P");
     }
     else
     {
-        log::Info("当前壁纸未声明 system-audio 权限，不启动系统音频采集");
-    }
-
-    // ---- 第 5 步：全局热键 ----
-    // 本机可能被其他程序占用（RegisterHotKey 返回 1409），失败只记警告不致命
-    if (!RegisterHotKey(ctrl_, kHotkeyQuit, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'))
-    {
-        log::Warn("注册热键 Ctrl+Alt+Q 失败：GetLastError={}", GetLastError());
-    }
-    if (!RegisterHotKey(ctrl_, kHotkeyReattach, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R'))
-    {
-        log::Warn("注册热键 Ctrl+Alt+R 失败：GetLastError={}", GetLastError());
-    }
-    if (!RegisterHotKey(ctrl_, kHotkeyTogglePause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'))
-    {
-        log::Warn("注册热键 Ctrl+Alt+P 失败：GetLastError={}", GetLastError());
+        if (!RegisterHotKey(ctrl_, kHotkeyQuit, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'Q'))
+        {
+            log::Warn("注册热键 Ctrl+Alt+Q 失败：GetLastError={}", GetLastError());
+        }
+        if (!RegisterHotKey(ctrl_, kHotkeyReattach, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'R'))
+        {
+            log::Warn("注册热键 Ctrl+Alt+R 失败：GetLastError={}", GetLastError());
+        }
+        if (!RegisterHotKey(ctrl_, kHotkeyTogglePause, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P'))
+        {
+            log::Warn("注册热键 Ctrl+Alt+P 失败：GetLastError={}", GetLastError());
+        }
     }
 
     // ---- 第 6 步：会话通知（锁屏/解锁事件）----
@@ -364,6 +402,10 @@ int App::Run()
     {
         log::Info("启动自检：壁纸尚未挂载（Shell 可能未就绪），看门狗将持续重试");
     }
+    if (managed_)
+    {
+        SendIpcStatus();  // 通知 UI 核心就绪与当前状态
+    }
 
     // ---- 第 9 步：消息循环 ----
     // 所有窗口消息、热键、定时器、WebView2 异步回调都在这里被派发；
@@ -379,6 +421,7 @@ int App::Run()
     // 先停输入捕获/宿主服务线程 → 再断播放器（WebView2 控制器 / mpv 进程）→ 释放 DComp/交换链 →
     // 最后销毁宿主窗口，避免悬空引用
     log::Info("开始退出：卸载壁纸并释放图形资源");
+    StopIpc();
     inputRouter_.Stop();
     systemBus_.Stop();
     audioBus_.Stop();
@@ -397,15 +440,13 @@ int App::Run()
 
 // 解析壁纸包并创建对应播放器：
 //   1) 覆盖路径：--wallpaper <文件/目录/wallpaper.json> 或环境变量 LWP_WALLPAPER
-//   2) 默认路径：<exe目录>\assets\wallpapers\demo-video（含 wallpaper.json）
+//   2) 默认路径：<exe目录>\assets\default_wallpapers\demo-video（含 wallpaper.json）
 //   3) LoadWallpaperPackage 读取/校验清单，失败直接写日志并回退演示动画
-//   4) PlayerRegistry 按 package.type 创建播放器（web → WebPlayer，video → VideoPlayer）
+//   4) PlayerRegistry 按 package.type 创建播放器（web → WebPlayer，video/gif → VideoPlayer，
+//      image → PicturePlayer）
 // 任何一步失败都不创建播放器，保留 RenderHost 的清屏色演示动画作为兜底。
 void App::StartPlayer()
 {
-    package_ = core::WallpaperPackage{};
-    hasPackage_ = false;
-
     const std::filesystem::path overridePath = core::GetWallpaperOverridePath();
     std::filesystem::path packageInput;
     const char* source = "默认壁纸包";
@@ -424,15 +465,130 @@ void App::StartPlayer()
         }
     }
 
-    core::WallpaperPackage package;
     std::string error;
-    if (!core::LoadWallpaperPackage(packageInput, package, error))
+    if (!InstallWallpaper(packageInput, nullptr, /*rebuild=*/false, error))
     {
-        log::Warn("壁纸包加载失败（{}）：{}，使用演示动画兜底", PathToUtf8(packageInput), error);
+        log::Warn("壁纸包加载失败（{}，来源 {}）：{}，使用演示动画兜底", PathToUtf8(packageInput),
+                  source, error);
         return;
     }
-    package_ = package;
-    hasPackage_ = true;
+    log::Info("壁纸包已加载（{}）", source);
+}
+
+bool App::SamePackagePath(const std::filesystem::path& a, const std::filesystem::path& b) const
+{
+    if (a.empty() || b.empty())
+    {
+        return false;
+    }
+    std::error_code ec1;
+    std::error_code ec2;
+    const std::wstring ca = std::filesystem::weakly_canonical(a, ec1).wstring();
+    const std::wstring cb = std::filesystem::weakly_canonical(b, ec2).wstring();
+    const std::wstring& wa = ec1 ? a.wstring() : ca;
+    const std::wstring& wb = ec2 ? b.wstring() : cb;
+    return CompareStringOrdinal(wa.c_str(), -1, wb.c_str(), -1, TRUE) == CSTR_EQUAL;
+}
+
+void App::ApplyPropertyOverrides(const json::Value& overrides)
+{
+    if (!overrides.IsObject() || !propertyStore_.HasDefinitions())
+    {
+        return;
+    }
+    for (const auto& [key, value] : overrides.ObjectValue())
+    {
+        bool changed = false;
+        std::string setError;
+        if (propertyStore_.SetValue(key, value, changed, setError))
+        {
+            if (changed)
+            {
+                log::Info("属性覆盖（IPC）：{} = {}", key, json::Serialize(value));
+            }
+        }
+        else if (!setError.empty())
+        {
+            log::Warn("属性覆盖（IPC）忽略 {}={}：{}", key, json::Serialize(value), setError);
+        }
+    }
+}
+
+void App::ApplyVolumeState(int volume, bool muted, std::string_view trigger)
+{
+    volume = std::clamp(volume, 0, 100);
+    const bool changed = !volumeControlled_ || volume_ != volume || muted_ != muted;
+    volumeControlled_ = true;
+    volume_ = volume;
+    muted_ = muted;
+    if (player_)
+    {
+        player_->SetVolume(volume_, muted_);
+    }
+    if (changed)
+    {
+        log::Info("音量状态（{}）：volume={} muted={}", trigger, volume_, muted_);
+    }
+}
+
+void App::ApplyVolumeFromIpc(const json::Value* volumeValue, const json::Value* mutedValue)
+{
+    int volume = volume_;
+    bool muted = mutedValue && mutedValue->IsBool() ? mutedValue->BoolValue() : muted_;
+    bool provided = false;
+    if (volumeValue && volumeValue->IsNumber())
+    {
+        volume = static_cast<int>(std::lround(volumeValue->NumberValue()));
+        provided = true;
+    }
+    if (mutedValue && mutedValue->IsBool())
+    {
+        provided = true;
+    }
+    if (provided)
+    {
+        ApplyVolumeState(volume, muted, "ipc-apply");
+    }
+}
+
+// 安装/切换壁纸包：
+//   1) 先 LoadWallpaperPackage 校验新包（失败直接返回，旧壁纸保持不变）；
+//   2) rebuild=true 时拆掉旧的桌面挂载与播放器/服务（运行时切换）；
+//   3) 按 type 创建并 Start 新播放器（失败则回退演示动画）；
+//   4) 初始化 PropertyStore 并应用 propertyOverrides（UI 下发的属性值）；
+//   5) 应用当前音量/静音与暂停状态，恢复键盘/音频权限服务；
+//   6) rebuild=true 时 RebuildDesktop 重新挂载。
+bool App::InstallWallpaper(const std::filesystem::path& input,
+                           const json::Value* propertyOverrides, bool rebuild, std::string& error)
+{
+    core::WallpaperPackage package;
+    std::string loadError;
+    if (!core::LoadWallpaperPackage(input, package, loadError))
+    {
+        error = "壁纸包校验失败：" + loadError;
+        return false;
+    }
+
+    if (rebuild)
+    {
+        // 运行时切换：先卸载旧桌面/播放器/宿主服务
+        TeardownDesktop();
+        inputRouter_.Reset();
+        inputRouter_.SetPlayer(nullptr);
+        inputRouter_.SetKeyboardEnabled(false);
+        if (audioEnabled_)
+        {
+            audioBus_.Stop();
+            audioEnabled_ = false;
+        }
+        if (player_)
+        {
+            player_->Shutdown();
+            player_.reset();
+        }
+        package_ = core::WallpaperPackage{};
+        hasPackage_ = false;
+    }
 
     std::string permissionText = "无";
     if (!package.permissions.empty())
@@ -447,46 +603,79 @@ void App::StartPlayer()
             permissionText += text::WideToUtf8(permission);
         }
     }
-    log::Info("壁纸包已加载（{}）：id={} title={} type={} entry={} root={} permissions=[{}]", source,
+    log::Info("壁纸包：id={} title={} type={} entry={} root={} permissions=[{}]",
               text::WideToUtf8(package.id), text::WideToUtf8(package.title),
               text::WideToUtf8(package.type), text::WideToUtf8(package.entry),
               PathToUtf8(package.root), permissionText);
-    // Step 4 权限模型：授权来源固定为当前壁纸包的 wallpaper.json permissions；未声明即拒绝
     log::Info("权限模型（授权来源：{} 的 wallpaper.json permissions；未声明即默认拒绝）："
               "pointer={} keyboard={} microphone={} network={} system-audio={}",
               text::WideToUtf8(package.id), package.HasPermission(L"pointer"),
               package.HasPermission(L"keyboard"), package.HasPermission(L"microphone"),
               package.HasPermission(L"network"), package.HasPermission(L"system-audio"));
 
-    std::unique_ptr<players::Player> player = players::PlayerRegistry::Create(package.type);
-    if (!player)
+    // Step 5 播放器子进程隔离：核心这里只创建代理；真正的播放器（WebView2/mpv/
+    // IDesktopWallpaper）由独立 PlayerHost 子进程（--player-host）运行。
+    if (!players::RemotePlayer::IsSupportedType(package.type))
     {
-        log::Warn("不支持的壁纸类型 \"{}\"（包：{}），使用演示动画兜底",
-                  text::WideToUtf8(package.type), text::WideToUtf8(package.id));
-        return;
+        error = "不支持的壁纸类型：" + text::WideToUtf8(package.type);
+        if (rebuild)
+        {
+            RebuildDesktop();
+        }
+        return false;
     }
-
-    // Start 只做同步准备（WebPlayer 发起异步环境创建；VideoPlayer 查找 mpv/校验路径）
+    std::unique_ptr<players::Player> player = std::make_unique<players::RemotePlayer>();
     if (!player->Start(package))
     {
-        log::Warn("{} 播放器启动失败（包：{}），使用演示动画兜底",
-                  text::WideToUtf8(package.type), text::WideToUtf8(package.id));
-        return;
+        error = text::WideToUtf8(package.type) + " 播放器启动失败";
+        if (rebuild)
+        {
+            RebuildDesktop();
+        }
+        return false;
+    }
+    player->SetFrameLimit(fpsLimit_);
+
+    package_ = std::move(package);
+    hasPackage_ = true;
+    player_ = std::move(player);
+    log::Info("{} 播放器启动中（独立子进程；包：{}，入口：{}）", text::WideToUtf8(package_.type),
+              text::WideToUtf8(package_.id), text::WideToUtf8(package_.entry));
+
+    // 输入与宿主服务：按键权限/音频权限来自新包 manifest
+    inputRouter_.SetPlayer(player_.get());
+    if (package_.HasPermission(L"keyboard"))
+    {
+        inputRouter_.SetKeyboardEnabled(true);
+    }
+    else
+    {
+        inputRouter_.SetKeyboardEnabled(false);
+        log::Info("键盘输入未启用（壁纸包未声明 keyboard 权限，默认拒绝）");
+    }
+    if (package_.HasPermission(L"system-audio"))
+    {
+        audioEnabled_ = audioBus_.Start();
+        if (!audioEnabled_)
+        {
+            log::Warn("AudioBus 启动失败，音频可视化不可用");
+        }
+    }
+    else
+    {
+        log::Info("当前壁纸未声明 system-audio 权限，不启动系统音频采集");
     }
 
-    log::Info("{} 播放器启动中（包：{}，入口：{}）", text::WideToUtf8(package.type),
-              text::WideToUtf8(package.id), text::WideToUtf8(package.entry));
-    player_ = std::move(player);
-    // 播放器创建后立即交给输入路由（Start 会在控制窗口创建后单独注册 RawInput）
-    inputRouter_.SetPlayer(player_.get());
-
-    // 初始化属性存储（壁纸包 properties 定义 → 当前值 → %APPDATA%\LiveWallpaper\settings.json），
-    // 并把初始属性值交给播放器；页面 ready 时 WebPlayer 会自动补发 properties 事件。
+    // 属性存储（保留/覆盖来自 UI 的值）→ 通知播放器（页面 ready 时补发）
     std::string propertyError;
     propertyStore_.Initialize(package_.id, package_.properties, &propertyError);
     if (!propertyError.empty())
     {
         log::Warn("PropertyStore：{}", propertyError);
+    }
+    if (propertyOverrides && propertyOverrides->IsObject())
+    {
+        ApplyPropertyOverrides(*propertyOverrides);
     }
     if (propertyStore_.HasDefinitions())
     {
@@ -496,6 +685,23 @@ void App::StartPlayer()
                   PathToUtf8(propertyStore_.SettingsPath()));
         player_->OnPropertiesChanged(propertyStore_.Values());
     }
+
+    // 音量/静音与暂停状态同步到新播放器
+    if (volumeControlled_ && player_)
+    {
+        player_->SetVolume(volume_, muted_);
+    }
+    const bool paused = pauseState_.IsPaused();
+    const std::string reasons = pauseState_.ReasonsString();
+    player_->SetPaused(paused, reasons);
+    lastAppliedPaused_ = paused;
+    lastAppliedReasons_ = reasons;
+
+    if (rebuild)
+    {
+        RebuildDesktop();
+    }
+    return true;
 }
 
 // 把 PauseState 聚合结果应用到播放器与输入路由（原因变化但暂停状态不变时也同步 reasons）。
@@ -520,6 +726,7 @@ void App::ApplyPauseState(std::string_view trigger)
     }
     // 暂停后立即 Tick：InputRouter 不必等下一次鼠标事件就补发 LEAVE 并停止转发；恢复后不额外动作
     inputRouter_.Tick();
+    SendIpcStatus();
 }
 
 // SystemBus 自动暂停条件变化：更新 PauseState 并重新应用聚合结果
@@ -672,24 +879,18 @@ bool App::RebuildDesktop()
     // 输入路由的显示器布局与本次挂载保持一致（下标 = DisplayIndex；重建后自动恢复转发）
     inputRouter_.SetMonitors(monitors);
 
-    // 4) 把播放器内容挂到每台显示器上（WebView2 挂 overlay visual；mpv 起子进程嵌宿主窗口）。
+    // 4) 把播放器内容挂到每台显示器上：RemotePlayer 把宿主窗口 HWND 与显示器矩形
+    //    发给播放器子进程，子进程在宿主窗口内创建自己的渲染子窗口/视觉树
+    //    （WebView2 使用子进程自己的 D3D11/DComp；mpv 嵌入该子窗口）。
     //    Attach 失败不致命：底层演示动画仍然可用，App 的 OnRenderTimer 会继续兜底。
     if (player_)
     {
         for (size_t i = 0; i < monitors.size(); ++i)
         {
-            IDCompositionVisual* overlay = renderer_.CreateOverlayVisual(i);
-            if (!overlay)
-            {
-                // WebPlayer 需要 overlay；VideoPlayer 忽略它。为空时照样 Attach，由播放器自己判断
-                log::Warn("创建叠加 visual 失败：显示器 {}（WebView2 类型将保持演示动画）", i);
-            }
             players::DisplayTarget target;
             target.displayIndex = i;
             target.hwnd = layer_.Windows()[i];
             target.monitorRect = monitors[i];
-            target.overlayVisual = overlay;
-            target.dcomp = renderer_.DCompDevice();
             player_->Attach(target);
         }
     }
@@ -816,6 +1017,11 @@ void App::OnWatchdogTimer()
             player_->OnPropertiesChanged(propertyStore_.Values());
         }
     }
+    // 播放器巡检：WebPlayer 确保 WebView2 组合托管顶层窗口保持鼠标穿透（不遮挡桌面命中）
+    if (player_)
+    {
+        player_->OnWatchdog();
+    }
 
     // 1) 图形设备尚未就绪（例如上次 OnGraphicsLost 重建失败）：每次看门狗重试 Init
     if (!graphicsReady_)
@@ -923,6 +1129,22 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
         app->inputRouter_.OnRawInput(reinterpret_cast<HRAWINPUT>(lParam));
         return DefWindowProcW(hwnd, msg, wParam, lParam);
 
+    case kMsgIpcLine:
+    {
+        auto* line = reinterpret_cast<std::string*>(lParam);
+        if (line)
+        {
+            app->OnIpcCommand(*line);
+            delete line;
+        }
+        return 0;
+    }
+
+    case kMsgIpcClosed:
+        log::Info("IPC：输入管道关闭（UI 进程已退出），核心服务退出");
+        DestroyWindow(hwnd);
+        return 0;
+
     case WM_DISPLAYCHANGE:
         // 分辨率/显示器拓扑变化：显示器矩形可能变了，直接按新布局重建
         log::Info("显示设置变化：{}x{}，重建壁纸", LOWORD(lParam), HIWORD(lParam));
@@ -978,11 +1200,401 @@ LRESULT CALLBACK App::CtrlProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
+// ============================================================================
+//  受管模式 IPC（stdin/stdout JSON 行）
+// ============================================================================
+
+void App::StartIpc()
+{
+    if (ipcStarted_)
+    {
+        return;
+    }
+    ipcIn_ = GetStdHandle(STD_INPUT_HANDLE);
+    ipcOut_ = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (!ipcIn_ || ipcIn_ == INVALID_HANDLE_VALUE || !ipcOut_ || ipcOut_ == INVALID_HANDLE_VALUE)
+    {
+        log::Warn("受管模式：标准输入/输出句柄无效，IPC 不可用");
+        return;
+    }
+    ipcStop_.store(false);
+    try
+    {
+        ipcThread_ = std::thread(&App::IpcReaderMain, this);
+        ipcStarted_ = true;
+        log::Info("IPC：受管模式已启动（stdin/stdout JSON 行）");
+    }
+    catch (const std::system_error& e)
+    {
+        log::Error("IPC：创建读取线程失败：{}", e.what());
+    }
+}
+
+void App::StopIpc()
+{
+    if (!ipcStarted_ && !ipcThread_.joinable())
+    {
+        ipcStarted_ = false;
+        return;
+    }
+    ipcStop_.store(true);
+    if (ipcThread_.joinable())
+    {
+        ipcThread_.join();
+    }
+    ipcStarted_ = false;
+}
+
+void App::IpcReaderMain()
+{
+    std::string pending;
+    char buffer[4096];
+    while (!ipcStop_.load())
+    {
+        DWORD available = 0;
+        if (!PeekNamedPipe(ipcIn_, nullptr, 0, nullptr, &available, nullptr))
+        {
+            const DWORD err = GetLastError();
+            if (err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED ||
+                err == ERROR_INVALID_HANDLE)
+            {
+                if (!ipcStop_.load())
+                {
+                    PostMessageW(ctrl_, kMsgIpcClosed, 0, 0);
+                }
+                return;
+            }
+            Sleep(30);
+            continue;
+        }
+        if (available == 0)
+        {
+            Sleep(15);
+            continue;
+        }
+        DWORD bytesRead = 0;
+        if (!ReadFile(ipcIn_, buffer, sizeof(buffer), &bytesRead, nullptr) || bytesRead == 0)
+        {
+            if (!ipcStop_.load())
+            {
+                PostMessageW(ctrl_, kMsgIpcClosed, 0, 0);
+            }
+            return;
+        }
+        pending.append(buffer, bytesRead);
+        std::size_t newline = 0;
+        while ((newline = pending.find('\n')) != std::string::npos)
+        {
+            std::string line = pending.substr(0, newline);
+            pending.erase(0, newline + 1);
+            if (!line.empty() && line.back() == '\r')
+            {
+                line.pop_back();
+            }
+            if (line.empty())
+            {
+                continue;
+            }
+            auto* heapLine = new std::string(std::move(line));
+            if (!PostMessageW(ctrl_, kMsgIpcLine, 0, reinterpret_cast<LPARAM>(heapLine)))
+            {
+                delete heapLine;
+            }
+        }
+        if (pending.size() > 1024 * 1024)
+        {
+            pending.clear();  // 异常超长行保护
+        }
+    }
+}
+
+void App::SendIpcEvent(const json::Value& event)
+{
+    if (!managed_ || !ipcOut_ || ipcOut_ == INVALID_HANDLE_VALUE)
+    {
+        return;
+    }
+    std::string line = json::Serialize(event);
+    line.push_back('\n');
+    std::lock_guard<std::mutex> lock(ipcWriteMutex_);
+    DWORD written = 0;
+    WriteFile(ipcOut_, line.data(), static_cast<DWORD>(line.size()), &written, nullptr);
+}
+
+json::Value App::BuildStatusJson() const
+{
+    using json::Value;
+    Value status = Value::MakeObject({});
+    status.Set("type", Value::MakeString("status"));
+    status.Set("appliedId", Value::MakeString(hasPackage_ ? text::WideToUtf8(package_.id) : std::string()));
+    status.Set("title", Value::MakeString(hasPackage_ ? text::WideToUtf8(package_.title) : std::string()));
+    status.Set("packageRoot", Value::MakeString(hasPackage_ ? PathToUtf8(package_.root) : std::string()));
+    status.Set("userPaused", Value::MakeBool(pauseState_.Has(PauseReason::User)));
+    status.Set("paused", Value::MakeBool(pauseState_.IsPaused()));
+    Value reasons = Value::MakeArray({});
+    if (pauseState_.IsPaused())
+    {
+        const std::string csv = pauseState_.ReasonsString();
+        std::size_t start = 0;
+        while (start < csv.size())
+        {
+            std::size_t comma = csv.find(',', start);
+            if (comma == std::string::npos)
+            {
+                comma = csv.size();
+            }
+            if (comma > start)
+            {
+                reasons.Push(Value::MakeString(csv.substr(start, comma - start)));
+            }
+            start = comma + 1;
+        }
+    }
+    status.Set("reasons", reasons);
+    status.Set("volume", Value::MakeNumber(volume_));
+    status.Set("muted", Value::MakeBool(muted_));
+    status.Set("volumeControlled", Value::MakeBool(volumeControlled_));
+    status.Set("playerActive", Value::MakeBool(player_ && player_->HasActiveContent()));
+    return status;
+}
+
+void App::SendIpcStatus()
+{
+    if (!managed_)
+    {
+        return;
+    }
+    SendIpcEvent(BuildStatusJson());
+}
+
+void App::SendIpcError(std::string_view context, std::string_view message)
+{
+    using json::Value;
+    Value event = Value::MakeObject({});
+    event.Set("type", Value::MakeString("error"));
+    event.Set("context", Value::MakeString(std::string(context)));
+    event.Set("message", Value::MakeString(std::string(message)));
+    log::Warn("IPC 错误（{}）：{}", context, message);
+    SendIpcEvent(event);
+}
+
+void App::OnIpcCommand(std::string_view line)
+{
+    json::Value doc;
+    json::ParseError parseError;
+    if (!json::Parse(line, doc, &parseError) || !doc.IsObject())
+    {
+        log::Warn("IPC：忽略非法 JSON（{}）：{}", parseError.message, line.substr(0, 160));
+        return;
+    }
+    const json::Value* typeValue = doc.Find("type");
+    if (!typeValue || !typeValue->IsString())
+    {
+        log::Warn("IPC：消息缺少 type 字段");
+        return;
+    }
+    const std::string type = typeValue->StringValue();
+
+    if (type == "applyWallpaper")
+    {
+        HandleIpcApplyWallpaper(doc);
+        return;
+    }
+    // clearWallpaper 在下方处理（需在 applyWallpaper 之后保持命令顺序）
+    if (type == "setProperty")
+    {
+        const json::Value* idValue = doc.Find("wallpaperId");
+        const json::Value* keyValue = doc.Find("key");
+        const json::Value* value = doc.Find("value");
+        if (!keyValue || !keyValue->IsString() || !value)
+        {
+            SendIpcError("setProperty", "缺少 key 或 value");
+            return;
+        }
+        if (!hasPackage_ || !player_)
+        {
+            return;  // 当前没有壁纸：忽略（下次 applyWallpaper 会带上完整 values）
+        }
+        if (idValue && idValue->IsString() &&
+            idValue->StringValue() != text::WideToUtf8(package_.id))
+        {
+            return;  // 不是当前壁纸的属性
+        }
+        bool changed = false;
+        std::string setError;
+        if (!propertyStore_.SetValue(keyValue->StringValue(), *value, changed, setError))
+        {
+            SendIpcError("setProperty", setError.empty() ? "属性值非法" : setError);
+            return;
+        }
+        if (changed)
+        {
+            log::Info("属性更新（IPC）：{}.{} = {}", text::WideToUtf8(package_.id),
+                      keyValue->StringValue(), json::Serialize(*value));
+            player_->OnPropertiesChanged(propertyStore_.Values());
+        }
+        return;
+    }
+    if (type == "setPaused")
+    {
+        const json::Value* pausedValue = doc.Find("paused");
+        if (!pausedValue || !pausedValue->IsBool())
+        {
+            SendIpcError("setPaused", "缺少布尔字段 paused");
+            return;
+        }
+        pauseState_.SetReason(PauseReason::User, pausedValue->BoolValue());
+        log::Info("IPC：设置用户暂停 paused={}", pausedValue->BoolValue());
+        ApplyPauseState("ipc");
+        SendIpcStatus();
+        return;
+    }
+    if (type == "setVolume")
+    {
+        const json::Value* volumeValue = doc.Find("volume");
+        if (!volumeValue || !volumeValue->IsNumber())
+        {
+            SendIpcError("setVolume", "缺少数字字段 volume");
+            return;
+        }
+        ApplyVolumeState(static_cast<int>(volumeValue->NumberValue() + (volumeValue->NumberValue() >= 0 ? 0.5 : -0.5)),
+                         muted_, "ipc");
+        SendIpcStatus();
+        return;
+    }
+    if (type == "setMuted")
+    {
+        const json::Value* mutedValue = doc.Find("muted");
+        if (!mutedValue || !mutedValue->IsBool())
+        {
+            SendIpcError("setMuted", "缺少布尔字段 muted");
+            return;
+        }
+        ApplyVolumeState(volume_, mutedValue->BoolValue(), "ipc");
+        SendIpcStatus();
+        return;
+    }
+    if (type == "setFpsLimit")
+    {
+        const json::Value* fpsValue = doc.Find("fps");
+        if (!fpsValue || !fpsValue->IsNumber())
+        {
+            SendIpcError("setFpsLimit", "缺少数字字段 fps");
+            return;
+        }
+        const double raw = fpsValue->NumberValue();
+        const int fps = static_cast<int>(raw + 0.5);
+        if (raw < 0 || !(fps == 0 || (fps >= 5 && fps <= 240)))
+        {
+            SendIpcError("setFpsLimit", "fps 必须是 0（不限）或 5..240");
+            return;
+        }
+        log::Info("IPC：设置帧率上限 fps={}", fps > 0 ? std::to_string(fps) : std::string("不限"));
+        fpsLimit_ = fps;
+        if (player_)
+        {
+            player_->SetFrameLimit(fpsLimit_);
+        }
+        SendIpcStatus();
+        return;
+    }
+    if (type == "clearWallpaper")
+    {
+        // 清除当前壁纸：停止播放器与依赖服务，回退演示动画（UI 删除当前壁纸前调用，
+        // 使子进程/ mpv 释放被占用的壁纸目录文件后再物理删除）
+        log::Info("IPC：清除当前壁纸（卸载播放器，回退演示动画）");
+        TeardownDesktop();
+        inputRouter_.Reset();
+        inputRouter_.SetPlayer(nullptr);
+        inputRouter_.SetKeyboardEnabled(false);
+        if (audioEnabled_)
+        {
+            audioBus_.Stop();
+            audioEnabled_ = false;
+        }
+        if (player_)
+        {
+            player_->Shutdown();
+            player_.reset();
+        }
+        package_ = core::WallpaperPackage{};
+        hasPackage_ = false;
+        RebuildDesktop();
+        SendIpcStatus();
+        return;
+    }
+    if (type == "queryStatus")
+    {
+        SendIpcStatus();
+        return;
+    }
+    if (type == "shutdown")
+    {
+        log::Info("IPC：收到 shutdown 命令，核心服务退出");
+        DestroyWindow(ctrl_);
+        return;
+    }
+    log::Warn("IPC：忽略未知命令类型 {}", type);
+}
+
+void App::HandleIpcApplyWallpaper(const json::Value& doc)
+{
+    const json::Value* rootValue = doc.Find("packageRoot");
+    if (!rootValue || !rootValue->IsString() || rootValue->StringValue().empty())
+    {
+        SendIpcError("applyWallpaper", "缺少 packageRoot");
+        return;
+    }
+    const std::filesystem::path input = text::Utf8ToWide(rootValue->StringValue());
+    const json::Value* values = doc.Find("values");
+    const json::Value* volumeValue = doc.Find("volume");
+    const json::Value* mutedValue = doc.Find("muted");
+    const json::Value* userPausedValue = doc.Find("userPaused");
+
+    // 同包：不重建播放器，只覆盖属性/音量/暂停
+    if (hasPackage_ && SamePackagePath(package_.root, input))
+    {
+        if (values && values->IsObject() && propertyStore_.HasDefinitions())
+        {
+            ApplyPropertyOverrides(*values);
+            if (player_)
+            {
+                player_->OnPropertiesChanged(propertyStore_.Values());
+            }
+        }
+        ApplyVolumeFromIpc(volumeValue, mutedValue);
+        if (userPausedValue && userPausedValue->IsBool())
+        {
+            pauseState_.SetReason(PauseReason::User, userPausedValue->BoolValue());
+            ApplyPauseState("ipc-apply");
+        }
+        SendIpcStatus();
+        return;
+    }
+
+    log::Info("IPC：切换壁纸 → {}", PathToUtf8(input));
+    std::string error;
+    if (!InstallWallpaper(input, values && values->IsObject() ? values : nullptr, /*rebuild=*/true,
+                          error))
+    {
+        SendIpcError("applyWallpaper", error);
+        SendIpcStatus();
+        return;
+    }
+    ApplyVolumeFromIpc(volumeValue, mutedValue);
+    if (userPausedValue && userPausedValue->IsBool())
+    {
+        pauseState_.SetReason(PauseReason::User, userPausedValue->BoolValue());
+        ApplyPauseState("ipc-apply");
+    }
+    SendIpcStatus();
+}
+
 }  // namespace
 
-int RunApp(HINSTANCE instance)
+int RunApp(HINSTANCE instance, bool managed)
 {
-    App app(instance);
+    App app(instance, managed);
     return app.Run();
 }
 

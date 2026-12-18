@@ -175,9 +175,11 @@ bool VideoPlayer::Start(const core::WallpaperPackage& package)
     {
         return true;
     }
-    if (package.type != L"video")
+    // video 与 gif 共用 mpv 后端（GIF 由 ffmpeg 解码、--loop-file=inf 循环播放）
+    if (package.type != L"video" && package.type != L"gif")
     {
-        log::Error("VideoPlayer 只能播放 video 类型壁纸包（收到 type={}）", text::WideToUtf8(package.type));
+        log::Error("VideoPlayer 只能播放 video/gif 类型壁纸包（收到 type={}）",
+                   text::WideToUtf8(package.type));
         return false;
     }
 
@@ -227,6 +229,9 @@ void VideoPlayer::Shutdown()
     }
     started_ = false;
     paused_ = false;
+    volumeControlled_ = false;
+    volume_ = 100;
+    muted_ = false;
     mpvExe_.clear();
     entryPath_.clear();
     videoArgs_ = core::VideoArguments{};
@@ -310,6 +315,44 @@ void VideoPlayer::SetPaused(bool paused, std::string_view reason)
               reason.empty() ? std::string_view("无") : reason, sent);
 }
 
+void VideoPlayer::SetVolume(int volume, bool muted)
+{
+    volume = volume < 0 ? 0 : (volume > 100 ? 100 : volume);
+    const bool changed = !volumeControlled_ || volume_ != volume || muted_ != muted;
+    volumeControlled_ = true;
+    volume_ = volume;
+    muted_ = muted;
+    if (!changed)
+    {
+        return;
+    }
+    std::size_t sent = 0;
+    for (auto& entry : entries_)
+    {
+        if (!entry->state)
+        {
+            continue;
+        }
+        // 写进共享状态：未连接的 mpv 连上后会立刻读到当前值
+        entry->state->volumeControlled.store(true);
+        entry->state->volume.store(volume_);
+        entry->state->muted.store(muted_);
+        const bool okVolume = WritePipeLine(
+            *entry->state, std::format("{{\"command\":[\"set_property\",\"volume\",{}]}}\n",
+                                       volume_));
+        const bool okMute = WritePipeLine(
+            *entry->state,
+            muted_ ? "{\"command\":[\"set_property\",\"mute\",true]}\n"
+                   : "{\"command\":[\"set_property\",\"mute\",false]}\n");
+        if (okVolume && okMute)
+        {
+            ++sent;
+        }
+    }
+    log::Info("VideoPlayer 音量设置：volume={} muted={}，通知 {} 个 mpv 实例", volume_, muted_,
+              sent);
+}
+
 std::unique_ptr<VideoPlayer::Entry> VideoPlayer::SpawnEntry(const DisplayTarget& target)
 {
     auto entry = std::make_unique<Entry>();
@@ -321,6 +364,9 @@ std::unique_ptr<VideoPlayer::Entry> VideoPlayer::SpawnEntry(const DisplayTarget&
     entry->state->readEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     entry->state->writeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     entry->state->paused.store(paused_);
+    entry->state->volumeControlled.store(volumeControlled_);
+    entry->state->volume.store(volume_);
+    entry->state->muted.store(muted_);
     if (!entry->state->stopEvent || !entry->state->readEvent || !entry->state->writeEvent)
     {
         log::Error("VideoPlayer：创建 IPC 事件对象失败：GetLastError={}", GetLastError());
@@ -400,7 +446,12 @@ std::wstring VideoPlayer::BuildCommandLine(const Entry& entry, HWND hwnd) const
     {
         args.push_back(L"--loop-file=inf");
     }
-    args.push_back(videoArgs_.muted ? L"--mute=yes" : L"--mute=no");
+    const bool effectiveMuted = volumeControlled_ ? muted_ : videoArgs_.muted;
+    args.push_back(effectiveMuted ? L"--mute=yes" : L"--mute=no");
+    if (volumeControlled_)
+    {
+        args.push_back(L"--volume=" + std::to_wstring(volume_));
+    }
 
     // 壁纸不需要任何界面元素；等比铺满裁切（类似 CSS object-fit: cover）
     args.push_back(L"--osd-level=0");
@@ -477,6 +528,16 @@ void VideoPlayer::PipeThreadMain(std::shared_ptr<SharedState> state, std::wstrin
     WritePipeLine(*state, state->paused.load()
                              ? "{\"command\":[\"set_property\",\"pause\",true]}\n"
                              : "{\"command\":[\"set_property\",\"pause\",false]}\n");
+    if (state->volumeControlled.load())
+    {
+        WritePipeLine(*state,
+                      std::format("{{\"command\":[\"set_property\",\"volume\",{}]}}\n",
+                                  state->volume.load()));
+        WritePipeLine(*state,
+                      state->muted.load()
+                          ? "{\"command\":[\"set_property\",\"mute\",true]}\n"
+                          : "{\"command\":[\"set_property\",\"mute\",false]}\n");
+    }
 
     // 3) 逐行读取事件：异步 ReadFile + 同时等待“数据到达”与“停止请求”
     std::string pending;

@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body {
+    margin: 0;
+    height: 100%;
+    overflow: hidden;
+    background: radial-gradient(ellipse at 50% 35%, #1a0b2e 0%, #0a0614 55%, #04020a 100%);
+    color: #fff;
+    font-family: "Consolas", "Cascadia Mono", "Courier New", monospace;
+  }
+  .wrap {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    position: relative;
+  }
+  .grid-bg {
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(255, 79, 216, 0.07) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(255, 79, 216, 0.07) 1px, transparent 1px);
+    background-size: 48px 48px;
+    mask-image: radial-gradient(ellipse at center, rgba(0,0,0,0.9), transparent 78%);
+    -webkit-mask-image: radial-gradient(ellipse at center, rgba(0,0,0,0.9), transparent 78%);
+  }
+  .time {
+    position: relative;
+    font-size: min(15vw, 26vh);
+    font-weight: 700;
+    letter-spacing: min(1vw, 1.6vh);
+    line-height: 1;
+    color: #ffe6fa;
+    text-shadow:
+      0 0 6px #ff4fd8,
+      0 0 18px #ff4fd8,
+      0 0 44px #ff4fd8,
+      0 0 90px #a21caf;
+  }
+  .date {
+    position: relative;
+    margin-top: 2.2vh;
+    font-size: min(2.6vw, 4.2vh);
+    letter-spacing: 0.5em;
+    color: #ff9be9;
+    text-shadow: 0 0 10px rgba(255, 79, 216, 0.8);
+    text-transform: uppercase;
+  }
+  .bar {
+    position: relative;
+    margin-top: 3vh;
+    width: min(56vw, 62vh);
+    height: 2px;
+    background: linear-gradient(90deg, transparent, #ff4fd8, #ffb454, #ff4fd8, transparent);
+    box-shadow: 0 0 14px #ff4fd8;
+  }
+  .zone {
+    position: absolute;
+    bottom: 3.2vh;
+    font-size: min(1.4vw, 2vh);
+    letter-spacing: 0.35em;
+    color: rgba(255, 155, 233, 0.55);
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="grid-bg"></div>
+  <div class="time" id="time">00:00:00</div>
+  <div class="date" id="date">—</div>
+  <div class="bar"></div>
+  <div class="zone">MSLIVEWALLPAPER · NEON CLOCK</div>
+</div>
+<script>
+(() => {
+  const props = { color: '#ff4fd8', showSeconds: true, hour12: false, subtitle: 'MSLIVEWALLPAPER · NEON CLOCK' };
+  let hostPaused = false;
+  const timeEl = document.getElementById('time');
+  const dateEl = document.getElementById('date');
+  const zoneEl = document.querySelector('.zone');
+  const barEl = document.querySelector('.bar');
+  const gridEl = document.querySelector('.grid-bg');
+  const weeks = ['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'];
+  function pad(n) { return String(n).padStart(2, '0'); }
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 79, 216];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function onPropsChanged() {
+    const c = props.color || '#ff4fd8';
+    const rgba = (a) => { const rgb = hexToRgb(c); return `rgba(${rgb[0]},${rgb[1]},${rgb[2]},${a})`; };
+    timeEl.style.textShadow = `0 0 6px ${c}, 0 0 18px ${c}, 0 0 44px ${c}, 0 0 90px ${c}`;
+    dateEl.style.color = c;
+    dateEl.style.textShadow = `0 0 10px ${rgba(0.8)}`;
+    if (barEl) {
+      barEl.style.background = `linear-gradient(90deg, transparent, ${c}, #ffb454, ${c}, transparent)`;
+      barEl.style.boxShadow = `0 0 14px ${c}`;
+    }
+    if (gridEl) {
+      gridEl.style.backgroundImage =
+        `linear-gradient(${rgba(0.07)} 1px, transparent 1px), linear-gradient(90deg, ${rgba(0.07)} 1px, transparent 1px)`;
+    }
+    if (zoneEl) zoneEl.textContent = props.subtitle || '';
+    tick();
+  }
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties' && m.values) {
+          for (const key in props) {
+            if (Object.prototype.hasOwnProperty.call(m.values, key) && m.values[key] !== null && m.values[key] !== undefined) {
+              props[key] = m.values[key];
+            }
+          }
+          onPropsChanged();
+        } else if (m.type === 'state') {
+          hostPaused = !!m.paused;
+        }
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  function tick() {
+    if (hostPaused) return;
+    const d = new Date();
+    let h = d.getHours();
+    let suffix = '';
+    if (props.hour12) {
+      suffix = h >= 12 ? ' PM' : ' AM';
+      h = h % 12 || 12;
+    }
+    const base = pad(h) + ':' + pad(d.getMinutes());
+    timeEl.textContent = props.showSeconds ? base + ':' + pad(d.getSeconds()) + suffix : base + suffix;
+    dateEl.textContent = d.getFullYear() + '.' + pad(d.getMonth() + 1) + '.' + pad(d.getDate()) + ' · ' + weeks[d.getDay()];
+  }
+  onPropsChanged();
+  setInterval(tick, 250);
+})();
+</script>
+</body>
+</html>

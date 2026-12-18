@@ -25,7 +25,9 @@
 
 namespace lwp::core {
 
-// 运行主服务（隐藏控制窗口 + 桌面壁纸挂载 + 渲染循环），返回进程退出码
-int RunApp(HINSTANCE instance);
+// 运行主服务（隐藏控制窗口 + 桌面壁纸挂载 + 渲染循环），返回进程退出码。
+// managed=true 时为“受管模式”：通过标准输入/输出与 UI 进程做 JSON 行 IPC
+// （不注册 Ctrl+Alt+Q/R/P 核心热键；stdin 关闭时自动退出），由 MSLiveWallpaper 启动。
+int RunApp(HINSTANCE instance, bool managed = false);
 
 }  // namespace lwp::core

@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "bokeh-drift",
+  "title": "光斑漂浮",
+  "type": "web",
+  "entry": "index.html",
+  "permissions": [],
+  "properties": {
+    "palette": {
+      "type": "dropdown",
+      "label": "配色",
+      "options": [
+        { "label": "暖色", "value": "warm" },
+        { "label": "冷色", "value": "cool" },
+        { "label": "黑白", "value": "mono" }
+      ],
+      "default": "warm"
+    },
+    "speed": { "type": "slider", "label": "漂浮速度", "min": 0.2, "max": 2.0, "step": 0.05, "default": 1.0 },
+    "size": { "type": "slider", "label": "光斑大小", "min": 0.5, "max": 2.0, "step": 0.05, "default": 1.0 }
+  }
+}

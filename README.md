@@ -11,6 +11,9 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 - **Step 2 已完成（InputRouter 鼠标交互转发）**：RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 桌面/图标/暂停过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`（移动/按下/抬起/滚轮/拖拽/离开）；移动限速 16ms，按下/抬起/滚轮不丢；普通应用窗口与暂停状态不转发；桌面图标默认不转发（`LWP_INPUT_OVER_ICONS=1` 可临时开启）；页面光标变化（`CursorChanged`）尝试跟随。
 - **Step 3 已完成（AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停）**：WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限控制）；时间/电源/显示/全屏/锁屏/远程桌面系统状态；暂停原因聚合（用户热键/全屏应用/电池/锁屏/远程桌面，任一原因即暂停）；壁纸属性定义解析、持久化到 `%APPDATA%\LiveWallpaper\settings.json` 并支持手改热更新；JS 事件协议 v2（`state.reasons`/`properties`/`audio`/`system`，完整 JSON 解析，非法/未知消息只告警不崩溃）。
 - **Step 4 已完成（权限模型与安全策略：指针/键盘/麦克风/网络）**：manifest `permissions` 全部生效、默认拒绝（启动日志记录授权来源，不记录按键内容/音频内容）；`pointer` 门控鼠标转发；`keyboard` 仅在桌面激活时被动捕获并过滤系统键/IME，经协议 v2 `key` + 自动注入的 DOM 适配脚本合成 `KeyboardEvent`；`microphone` 经 WebView2 `PermissionRequested` 仅虚拟主机来源+权限允许，其余拒绝；`network` 控制外部网络资源（未授权 403）；所有页面禁用上下文菜单/DevTools/脚本对话框/状态栏/缩放，外链导航/弹窗/下载一律拒绝。
+- **MSLiveWallpaper 桌面应用（UI + 核心整合，2026-12-17）**：`MSLiveWallpaper.exe` 作为唯一入口，启动后自动拉起核心 `LiveWallpaper.exe --managed` 并通过 stdin/stdout JSON 行 IPC 控制真实桌面壁纸——「应用 / 暂停 / 音量 / 静音 / 属性设置」实时生效到桌面；核心崩溃自动重启；关闭界面隐藏到托盘（壁纸继续播放），托盘退出同时停止核心与 mpv。新增开机自启动（HKCU Run + `--autostart` 隐藏启动）；右侧「预览壁纸」与放大的底部「当前壁纸」改为实时动图 iframe（悬停显示播放/暂停按钮，预览暂停与真实壁纸暂停完全隔离，属性修改实时同步到预览动图与桌面壁纸）；11 个示例壁纸包升级为协议 v2 属性/暂停响应（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)）。
+- **播放器子进程隔离（2026-12-17）**：核心 `LiveWallpaper.exe --managed` 只负责桌面挂载/演示动画兜底/输入/音频/系统/暂停/属性/UI IPC；真正的播放器（WebView2 / mpv / IDesktopWallpaper）运行在独立 `LiveWallpaper.exe --player-host` 子进程中，由核心 `RemotePlayer` 代理通过 stdin/stdout JSON 行 IPC 驱动。子进程在宿主窗口内创建自己的渲染子窗口（web 类型使用子进程本地 D3D11/DComp + WebView2 composition hosting；mpv 嵌入该子窗口）。子进程崩溃/退出会自动检测、清理残留进程树（mpv/WebView2）、按退避自动重启并重发完整状态，连续异常则回退演示动画（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md) 6.4）。
+- **预览加载修复（2026-12-17）**：解决实时预览 iframe 每次切换固定约 2 秒加载、以及 UI 隐藏 10 秒释放 WebView2 后预览加载失败的问题——WebView2 关闭 SmartScreen 导航节流（`--disable-features=msSmartScreenProtection`，本地虚拟主机内容无需在线信誉检查），预览虚拟主机映射改为记录「主机→包目录」并在 UI WebView2 重建/目录变化时重新注册；修复后预览 iframe 加载 ~18–72ms（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md) 6.4）。
 
 ## 构建
 
@@ -27,13 +30,44 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 cmd /c build.bat
 ```
 
-产物位于 `build/bin/LiveWallpaper.exe`；`third_party/mpv` 存在时会复制 `mpv.exe` 与 `d3dcompiler_43.dll` 到 `build/bin/mpv/`。如 VS Build Tools 不在默认位置，可设置环境变量 `LWP_VS_DIR` 指向安装根目录（或依赖 `vswhere` 自动探测）。
+产物位于 `build/bin/LiveWallpaper.exe`（核心壁纸服务）与 `build/bin/MSLiveWallpaper.exe`（桌面应用入口：UI + 自动管理核心），首次使用直接运行 `build/bin/MSLiveWallpaper.exe` 即可；`third_party/mpv` 存在时会复制 `mpv.exe` 与 `d3dcompiler_43.dll` 到 `build/bin/mpv/`；`assets/`（含 `assets/ui` 界面资源与示例壁纸包）会复制到 `build/bin/assets/`（内容未变的文件不重写，保留修改时间以复用缩略图缓存）。如 VS Build Tools 不在默认位置，可设置环境变量 `LWP_VS_DIR` 指向安装根目录（或依赖 `vswhere` 自动探测）。
 
 ## 运行
 
-1. 默认壁纸包是 `assets\wallpapers\demo-video`（`wallpaper.json` + `index.html`，`type: web`）：把一个本地视频放到 `assets/wallpapers/demo-video/video.mp4`（建议 H.264 MP4、1080p/4K、可循环；视频文件不入库；构建时会随 `assets/` 复制到 `build/bin/assets/`）。
+1. 默认壁纸包是 `assets\default_wallpapers\demo-video`（`wallpaper.json` + `index.html`，`type: web`）：把一个本地视频放到 `assets/default_wallpapers/demo-video/video.mp4`（建议 H.264 MP4、1080p/4K、可循环；视频文件不入库；构建时会随 `assets/` 复制到 `build/bin/assets/`）。
 2. 运行 `build/bin/LiveWallpaper.exe`，**不要以管理员身份运行**。
 3. 缺少 `video.mp4`、`wallpaper.json` 校验失败、mpv 不可用或 WebView2 不可用时，程序回退到清屏色演示动画并在日志写明原因。
+
+### MSLiveWallpaper 桌面应用
+
+```bat
+build\bin\MSLiveWallpaper.exe                 :: 正常启动：主界面 + 自动启动核心桌面壁纸
+build\bin\MSLiveWallpaper.exe --autostart     :: 开机自启动模式：隐藏到托盘，直接恢复桌面壁纸
+build\bin\MSLiveWallpaper.exe --library test_resource   :: 可选：附加壁纸库目录（可重复）
+```
+
+- **合并启动**：`MSLiveWallpaper.exe` 自动启动同目录的 `LiveWallpaper.exe --managed`（隐藏窗口），通过标准输入/输出 JSON 行 IPC 下发 `applyWallpaper / setProperty / setPaused / setVolume / setMuted / shutdown` 并接收 `status / error`；核心退出时 UI 自动重启并恢复当前壁纸与状态。
+- **真实控制**：界面/托盘里的应用壁纸、暂停/继续、音量、静音、属性修改都会作用到桌面壁纸（Web 页面经协议 v2 `properties/state/volume`，mpv 经 IPC `volume/mute/pause`）；核心原有全屏/电池/锁屏/远程桌面自动暂停继续生效。
+- **托盘与退出**：关闭主窗口只隐藏到托盘（桌面壁纸继续播放）；托盘右键菜单：打开/隐藏主界面、暂停/继续、静音、音量（六档）、切换壁纸、设置、退出；退出时先停止核心与 mpv 再退出；全局热键 `Ctrl+Alt+P` 暂停/继续、`Ctrl+Alt+M` 静音（受管模式核心不再注册热键）。
+- **主界面**：按原型图实现顶部软件设置（设置/导入）与品牌名（深色/亮色主题适配图标）、左侧类型过滤栏（全部/图片/视频/Web/交互型/音频响应）、中间搜索/排序/3 列缩略图网格/分页、右侧实时预览壁纸 + 属性设置（仅选中显示）+ 应用/取消、底部放大后的当前壁纸实时预览 + 快捷控制；深色/亮色主题、纯直角样式。壁纸网格无预留黑框，悬停时在预览图底部弹出半透明黑框显示名称，选中的壁纸在网格中微微放大。
+- **收藏 / 物理删除 / 拖放导入（2026-12-18）**：
+  - 收藏：卡片左上角悬停/聚焦显示蓝紫粉渐变四角星，点击收藏后星标常显并置顶显示（`settings.json` 的 `favorites` 持久化，重启/重扫保持），再次点击取消收藏。
+  - 删除：卡片右上角悬停/聚焦显示红色叉，点击弹出确认对话框；确认后物理删除壁纸包目录（并清理设置里的标题/属性/收藏条目）。删除当前应用壁纸时优先自动切换到其他壁纸（无可用壁纸则回退演示动画），等核心停止旧播放器后再删除文件。
+  - 拖放导入：将图片 / 动图 / 视频 / HTML 文件拖到中间壁纸区（显示“松开以导入壁纸”遮罩）即可导入，复用「导入」按钮的完整导入流程（WebView2 `postMessageWithAdditionalObjects` 获取真实文件路径；单文件导入后自动应用）。
+- **应用图标**：`assets/ui/app.ico` 由 `assets/ico` 的源图生成（多尺寸 ICO，白底黑标）并嵌入 `MSLiveWallpaper.exe`/`LiveWallpaper.exe` 资源、同时用于窗口/托盘；UI 顶栏品牌图标按深色/亮色主题切换反色图标（`logo-dark.png` / `logo-light.png`）。
+- **导入增强（单文件 + 壁纸包文件夹）**：
+  - 顶部「导入」选择单个或多个壁纸文件（图片 `.jpg/.jpeg/.png/.bmp/.tif/.tiff`、动图 `.gif`、视频 `.mp4/.webm/.mkv/.mov/.m4v/.avi`、网页 `.html/.htm`），自动在用户壁纸库生成自包含壁纸包目录（`wallpaper.json` + 文件副本）；单文件导入成功后直接应用为当前壁纸；
+  - **静态图片**走新增的 `image` 类型 `PicturePlayer`（Windows `IDesktopWallpaper` 设为系统壁纸，零常驻开销，Fill 等比铺满裁切）；**GIF** 走 `gif` 类型复用 mpv 循环播放；**视频** 走现有 mpv；**HTML** 按 Lively 做法：确认后把它所在的整个文件夹整体复制进壁纸库（保留相对路径 CSS/JS/图片，默认无权限）；
+  - HTML 所在目录若已有 `wallpaper.json` 则按壁纸包目录导入；重名自动生成 `-2`/`-3` 后缀；原有「导入壁纸包文件夹」保留在设置弹窗。
+- **实时预览**：右侧预览与底部当前壁纸按类型显示——Web 为页面 iframe、video 为 `video-preview.html` iframe（以上支持悬停暂停，**与真实壁纸暂停隔离**）、image/gif 直接 `<img>` 显示（GIF 原生播放动图）；属性修改实时同步到预览动图（以及真实桌面壁纸）；卡片网格仍用静态低内存缩略图；主窗口隐藏/最小化时自动暂停预览 iframe。
+- **内存优化**：主界面隐藏到托盘/最小化时立即挂起 UI WebView2（`TrySuspend` + 内存目标 Low），隐藏超过 10 秒自动释放整套 UI WebView2 环境（含缩略图服务环境引用，使浏览器/渲染/GPU 进程退出）；再次打开时惰性重建并恢复状态（约 2–3 秒）。`--autostart` 隐藏启动时完全不创建 UI WebView2，首次打开主界面才创建。核心 `WebPlayer` 暂停时把内存目标降为 Low；锁屏暂停（`locked`）时隐藏页面并 `TrySuspend` 挂起，解锁恢复并重发状态；全屏/用户/电池暂停不隐藏页面，避免露出下层桌面。
+- **壁纸重命名**：选中壁纸后在右侧「设置内容」顶部修改「壁纸名称」并点击「重命名」（或卡片右键「重命名壁纸」）；标题作为 UI 覆盖保存到 `settings.json` 的 `titles`（不修改壁纸包 `wallpaper.json`），对内置与用户壁纸都有效，重启/重扫保持。
+- **帧率上限**：设置弹窗「壁纸帧率上限」可选 15 / 24 / 30 / 60 / 不限（默认 30，0=不限）；写入 `settings.json` 的 `fpsLimit`，经核心 IPC `setFpsLimit` 与协议 v2 `state.fpsLimit` 动态下发到 Web 壁纸动画与预览 iframe（注入脚本重写 rAF 节流门限；165Hz 屏上 30 实际约 27.5fps、60 约 55fps 为 vsync 取整；视频/GIF 保持自身帧率）。
+- **壁纸包存储位置**：默认内置示例库在 `<exe>\assets\default_wallpapers`，用户导入库在开发布局下为项目根 `wallpapers/`（已加入 `.gitignore`，不入库；非开发布局回退 `%APPDATA%\MSLiveWallpaper\wallpapers`）；设置弹窗「壁纸库」可「更改存储位置…」（可选迁移现有壁纸，写入 `settings.json` 的 `wallpaperDir`）。
+- **开机自启动**：设置弹窗开关写入/删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MSLiveWallpaper`（`"<exe>" --autostart`），并处理 StartupApproved 禁用标记；`--autostart` 启动时不显示主窗口，直接托盘常驻并恢复桌面壁纸。
+- **缩略图**：包内 `thumbnail` 优先（SVG 直接使用；光栅图 WIC 缩放为 480px 宽 JPEG 缓存；单文件导入的图片/GIF 直接把 `thumbnail` 指向自身）；缺失时隐藏 WebView2 抓取首帧生成缓存。
+- **数据路径**：`assets/default_wallpapers`（内置示例）+ 项目根 `wallpapers/`（导入默认，可设置更改；非开发布局 `%APPDATA%\MSLiveWallpaper\wallpapers`）；设置 `%APPDATA%\MSLiveWallpaper\settings.json`；缩略图缓存 `%LOCALAPPDATA%\MSLiveWallpaper\thumbnails`；UI 日志 `%LOCALAPPDATA%\MSLiveWallpaper\logs\app.log`；核心日志 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`。
+- 详细架构、IPC 协议、验证记录与限制见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)。
 
 ### 壁纸包与自定义壁纸
 
@@ -48,10 +82,12 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 | path 形式 | 行为 |
 |---|---|
-| 含 `wallpaper.json` 的目录 | 按 manifest 加载，`type` 决定播放器（`web` / `video`） |
+| 含 `wallpaper.json` 的目录 | 按 manifest 加载，`type` 决定播放器（`web` / `video` / `image` / `gif`） |
 | `wallpaper.json` 文件 | 同上（包根目录为其所在目录） |
 | 单个 HTML 文件（`.html`/`.htm`） | 兼容旧用法：推断为 `type: web` 临时包 |
 | 单个视频文件（`.mp4`/`.webm`/`.mkv`/`.mov`/`.m4v`/`.avi`） | 推断为 `type: video` 临时包（走 mpv） |
+| 单个静态图片（`.jpg`/`.jpeg`/`.png`/`.bmp`/`.tif`/`.tiff`） | 推断为 `type: image` 临时包（`IDesktopWallpaper` 系统壁纸） |
+| 单个动图（`.gif`） | 推断为 `type: gif` 临时包（复用 mpv 循环播放） |
 | 含 `index.html` 的目录（无 manifest） | 兼容旧用法：推断为 `type: web` 临时包 |
 
 #### 壁纸包 `wallpaper.json`（version 1）
@@ -60,13 +96,13 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 |---|---|
 | `version` | 必填，包格式版本（当前仅支持 `1`） |
 | `id` / `title` | 必填唯一标识 / 可选展示名（缺省用 `id`） |
-| `type` | 必填，播放器类型：`web`（WebView2）/ `video`（mpv） |
+| `type` | 必填，播放器类型：`web`（WebView2）/ `video`（mpv）/ `gif`（mpv 循环）/ `image`（`IDesktopWallpaper` 系统壁纸） |
 | `entry` | 必填，入口文件（包内相对路径；不能是绝对路径或包含 `..`） |
 | `thumbnail` | 可选预览图（包内相对路径，壁纸库用） |
 | `requiredFiles` | 可选，入口之外的必需文件数组（缺失则校验失败、回退演示动画） |
 | `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝；Step 4 起全部生效（见“权限模型与安全策略”） |
 | `properties` | 可选对象，用户可调属性定义：`slider`（`min`/`max`/`step`/`default`）、`color`（`#RRGGBB`）、`dropdown`（`options`/`default`）、`checkbox`、`text`、`file`（可选 `label`）；当前值持久化到 `%APPDATA%\LiveWallpaper\settings.json` |
-| `arguments` | 可选播放参数，`type: video` 生效：`loop`（默认 `true`）、`muted`（默认 `true`）、`hwdec`（默认 `"auto-safe"`）、`mpvArgs`（追加给 mpv 的参数数组） |
+| `arguments` | 可选播放参数，`type: video/gif` 生效：`loop`（默认 `true`）、`muted`（默认 `true`）、`hwdec`（默认 `"auto-safe"`）、`mpvArgs`（追加给 mpv 的参数数组） |
 
 `type: web` 示例（即默认 demo-video 包）：
 
@@ -100,7 +136,8 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 - Web 壁纸：WebView2 通过虚拟主机 `https://wallpaper.local/` 映射包根目录；任意自包含 HTML/CSS/JS/Canvas 页面均可渲染。鼠标交互（Step 2）与键盘/麦克风（Step 4）均已支持，但需在壁纸包 `wallpaper.json` 的 `permissions` 中声明对应权限（默认拒绝；单文件 `--wallpaper x.html` 没有 manifest，因此默认不接收指针/键盘输入，需要交互请使用带 `permissions` 的壁纸包目录）。
 - 视频壁纸：mpv 子进程以 `--wid=<宿主窗口>` 嵌入宿主窗口，`vo=gpu`（`gpu-context=d3d11`）+ `--hwdec` 硬解、`--panscan=1.0` 等比铺满裁切、`--loop-file=inf`、默认静音；暂停/恢复经命名管道 JSON IPC 下发。`mpv.exe` 查找顺序：环境变量 `LWP_MPV`（可指 exe 或目录）→ `<exe目录>\mpv\mpv.exe` → `<exe目录>\mpv.exe` → `<程序目录>\..\..\third_party\mpv\mpv.exe`。
-- 页面如需使用宿主事件协议（`ready/state/error`），需自行接入 `window.chrome.webview`（参考 `assets/wallpapers/demo-video/index.html`）；不接入也不影响页面渲染。mpv 视频壁纸由宿主直接通过 IPC 暂停/恢复。
+- 静态图片壁纸（`type: image`）：通过 Windows `IDesktopWallpaper` 设为系统壁纸（`Fill` 等比铺满裁切，`SetWallpaper(NULL, path)`），不常驻渲染进程；退出程序后图片保持为 Windows 桌面壁纸（与 Lively 一致）。GIF（`type: gif`）复用 mpv 子进程循环播放。
+- 页面如需使用宿主事件协议（`ready/state/error`），需自行接入 `window.chrome.webview`（参考 `assets/default_wallpapers/demo-video/index.html`）；不接入也不影响页面渲染。mpv 视频壁纸由宿主直接通过 IPC 暂停/恢复。
 - 性能基线（1080p H.264 视频、2560×1600@200%、3 秒采样，详见 [HANDOFF.md](HANDOFF.md)）：mpv 总内存约 404MB / CPU 7.3% 单核 / GPU 16.0%；WebView2 `<video>` 约 721MB / 16.4% 单核 / 30.0%。
 
 ### 鼠标交互（Step 2）
@@ -178,7 +215,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 | 消息 | 含义 |
 |---|---|
-| `{"version":2,"type":"state","paused":bool,"reasons":["user",...]}` | 暂停/恢复 + 生效的原因列表（`user`/`fullscreen`/`battery`/`locked`/`remote`） |
+| `{"version":2,"type":"state","paused":bool,"reasons":["user",...],"fpsLimit":30}` | 暂停/恢复 + 生效的原因列表（`user`/`fullscreen`/`battery`/`locked`/`remote`）+ 动画帧率上限（0=不限，宿主动态下发） |
 | `{"version":2,"type":"properties","values":{...}}` | 属性当前值快照（页面 `ready` 时及每次变更） |
 | `{"version":2,"type":"audio","bands":[128 个 0..1 数值]}` | 系统音频频谱（约 30Hz；需 `system-audio` 权限；暂停时不发送） |
 | `{"version":2,"type":"system","time":{...},"power":{...},"display":{...},"session":{...},"fullscreen":bool}` | 系统状态（约 1Hz 或变化时）；`time` 含 `unixMs/utcOffsetMinutes/year/month/day/hour/minute/second/weekday`，`power` 含 `onAc/hasBattery/batteryPercent/charging`，`display` 含 `count/width/height/dpi/scale`，`session` 含 `locked/remote` |
@@ -206,10 +243,13 @@ src\
               系统音频频谱（audio_bus）、系统状态总线（system_bus）
   players\    player（Player 抽象接口）、player_registry（按壁纸包 type 创建）
     web\      web_player（WebView2 composition hosting，协议 v2 事件）
-    video\    video_player（mpv 子进程 + JSON IPC）
-  ui\         设置界面，后续阶段填充
-assets\       壁纸资源（demo-video 的 wallpaper.json + HTML 页面；本地视频不入库）
+    video\    video_player（mpv 子进程 + JSON IPC，video/gif 共用）
+    image\    picture_player（静态图片：IDesktopWallpaper 系统壁纸）
+  ui\         设置界面占位（后续阶段）
+  ui_app\     MSLiveWallpaper 桌面应用（main / ui_app 窗口托盘 WebView2 宿主与核心集成 / core_client 核心子进程 IPC / autostart 开机自启动 / store 库与设置 / thumbnail 缩略图）
+assets\       壁纸资源（default_wallpapers 内置示例壁纸包；ui 界面 HTML/CSS/JS 与图标；本地视频不入库）
+wallpapers\   用户导入的壁纸包（默认存储位置；.gitignore 忽略，不入库）
 scripts\      开发辅助脚本（下载 WebView2 SDK / mpv）
 ```
 
-详细架构、踩坑记录、验证记录与路线图见 [HANDOFF.md](HANDOFF.md)；Phase 1 后续落地顺序（壁纸包/Player 接口/输入/音频/协议/多进程）见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)。
+详细架构、踩坑记录、验证记录与路线图见 [HANDOFF.md](HANDOFF.md)；Phase 1 后续落地顺序（壁纸包/Player 接口/输入/音频/协议/多进程）见 [docs/PHASE1_PLAN.md](docs/PHASE1_PLAN.md)；UI 原型说明见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)。

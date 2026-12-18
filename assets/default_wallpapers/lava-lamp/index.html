@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b0308; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0, dpr = 1;
+  const PALETTES = {
+    lava: [[255, 90, 60], [255, 170, 60], [230, 50, 140], [150, 60, 255], [255, 110, 160]],
+    aurora: [[60, 220, 180], [80, 160, 255], [140, 100, 255], [60, 240, 220], [110, 200, 255]],
+    sunset: [[255, 120, 60], [255, 200, 80], [255, 70, 120], [200, 80, 255], [255, 160, 90]],
+  };
+  const props = { palette: 'lava', speed: 1.0, blobSize: 1.0 };
+  let hostPaused = false;
+  function onPropsChanged() {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  const blobs = Array.from({ length: 8 }, (_, i) => ({
+    cx: 0.2 + Math.random() * 0.6,
+    cy: 0.2 + Math.random() * 0.6,
+    ax: 0.12 + Math.random() * 0.22,
+    ay: 0.14 + Math.random() * 0.24,
+    fx: 0.25 + Math.random() * 0.35,
+    fy: 0.25 + Math.random() * 0.35,
+    ph: Math.random() * 6.283,
+    r: 0.14 + Math.random() * 0.12,
+    color: PALETTES.lava[i % PALETTES.lava.length],
+  }));
+  onPropsChanged = function () {
+    const pal = PALETTES[props.palette] || PALETTES.lava;
+    for (let i = 0; i < blobs.length; i++) blobs[i].color = pal[i % pal.length];
+  };
+  onPropsChanged();
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt;
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+    const speed = Math.max(0.05, Number(props.speed) || 1);
+    const sizeScale = Math.max(0.1, Number(props.blobSize) || 1);
+
+    const bg = ctx.createRadialGradient(w * 0.5, h * 0.35, 0, w * 0.5, h * 0.5, Math.max(w, h) * 0.8);
+    bg.addColorStop(0, '#2a0a16');
+    bg.addColorStop(0.55, '#14040c');
+    bg.addColorStop(1, '#070208');
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 灯管外框高光
+    const lamp = ctx.createLinearGradient(0, 0, w, 0);
+    lamp.addColorStop(0, 'rgba(0,0,0,0.55)');
+    lamp.addColorStop(0.16, 'rgba(255,255,255,0.05)');
+    lamp.addColorStop(0.5, 'rgba(255,255,255,0.09)');
+    lamp.addColorStop(0.84, 'rgba(255,255,255,0.05)');
+    lamp.addColorStop(1, 'rgba(0,0,0,0.55)');
+    ctx.fillStyle = lamp;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'lighter';
+    for (const b of blobs) {
+      const x = (b.cx + Math.sin(t * b.fx * speed + b.ph) * b.ax) * w;
+      const y = (b.cy + Math.cos(t * b.fy * speed + b.ph * 1.4) * b.ay) * h;
+      const pulse = 0.86 + 0.14 * Math.sin(t * 0.9 * speed + b.ph);
+      const radius = b.r * Math.min(w, h) * 1.55 * pulse * sizeScale;
+      const g = ctx.createRadialGradient(x, y, radius * 0.08, x, y, radius);
+      const c = b.color;
+      g.addColorStop(0, `rgba(${c[0]},${c[1]},${c[2]},0.95)`);
+      g.addColorStop(0.45, `rgba(${c[0]},${c[1]},${c[2]},0.62)`);
+      g.addColorStop(0.8, `rgba(${c[0]},${c[1]},${c[2]},0.16)`);
+      g.addColorStop(1, `rgba(${c[0]},${c[1]},${c[2]},0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(x, y, radius, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    const vg = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.3, w / 2, h / 2, Math.max(w, h) * 0.78);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.6)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, w, h);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

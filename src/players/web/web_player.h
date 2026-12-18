@@ -50,7 +50,7 @@
 //  JS 事件协议 v2（Step 3 起；宿主发送 version=2，接收 version=1/2 兼容旧页面）
 //  ---------------------------------------------------------------------------
 //  宿主 → JS（PostWebMessageAsJson）：
-//    {"version":2,"type":"state","paused":bool,"reasons":["user",...]}   暂停/恢复 + 原因（任一原因存在即暂停）
+//    {"version":2,"type":"state","paused":bool,"reasons":["user",...],"fpsLimit":30}   暂停/恢复 + 原因 + 帧率上限（0=不限）
 //    {"version":2,"type":"properties","values":{...}}                   属性当前值（ready 初始化 + 变更通知）
 //    {"version":2,"type":"audio","bands":[128 个数 0..1]}                音频频谱（约 30Hz；需 system-audio 权限；暂停时停发）
 //    {"version":2,"type":"system","time":{...},"power":{...},"display":{...},"session":{...},"fullscreen":bool}
@@ -70,6 +70,10 @@
 //    OnInput 调用 ICoreWebView2CompositionController::SendMouseInput 注入页面
 //    （MOVE / LEFT/RIGHT/MIDDLE DOWN/UP / WHEEL / LEAVE），并在 CursorChanged
 //    事件中尽力 SetCursor 跟随页面光标。
+//    注意：composition controller 仍会在 WebView2 浏览器进程里创建一个顶层托管窗口
+//    （Chrome_WidgetWin_1，全屏可见），必须给它加 WS_EX_TRANSPARENT 让系统鼠标命中穿透，
+//    否则它会盖住桌面/图标层导致桌面右键与图标点击全部失效（见 web_player.cpp 的
+//    EnsureBrowserWindowClickThrough / OnWatchdog）。
 //
 //  ---------------------------------------------------------------------------
 //  权限模型与安全策略（Step 4）
@@ -144,6 +148,10 @@ public:
     void SetPaused(bool paused, std::string_view reason = {}) override;
     bool IsPaused() const override { return paused_; }
 
+    // 设置 Web 动画帧率上限（fps；0=不限，默认 30）。通过 state.fpsLimit 通知已就绪页面，
+    // 新页面 ready 时自动同步；注入的 kFrameLimitScript 据此调整 rAF 节流门限。
+    void SetFrameLimit(int fps) override;
+
     // Step 4 权限模型：是否授权接收指针/键盘输入（来自 wallpaper.json permissions，默认拒绝）
     bool AcceptsPointer() const override { return pointerAllowed_; }
     bool AcceptsKeyboard() const override { return keyboardAllowed_; }
@@ -157,8 +165,12 @@ public:
     //   audio      → 仅当包有 system-audio 权限、未暂停且页面 ready 时广播（约 30Hz）
     //   system     → 保存快照并广播给已 ready 页面（页面 ready 时补发）
     void OnPropertiesChanged(const core::PropertyValues& values) override;
+    void SetVolume(int volume, bool muted) override;
     void OnAudioFrame(const core::AudioFrame& frame) override;
     void OnSystemState(const core::SystemState& state) override;
+
+    // App 看门狗巡检（每 500ms）：确保 WebView2 组合托管顶层窗口保持鼠标穿透
+    void OnWatchdog() override;
 
 private:
     // 每台显示器一条记录（生命周期与对应宿主窗口绑定）
@@ -181,6 +193,8 @@ private:
         bool controllerRequested = false;                // 是否已发起控制器创建（防重复发起）
         bool active = false;                             // 页面是否加载成功（计入 activeCount_）
         bool ready = false;                              // JS 是否已上报 ready（可接收 state 事件）
+        bool suspended = false;                          // 暂停时已 TrySuspend 挂起（降低内存）
+        bool suspendPending = false;                     // TrySuspend 异步调用进行中
         bool inputFailLogged = false;                    // SendMouseInput 失败只记一次日志（防刷屏）
         bool cursorLogged = false;                       // CursorChanged 日志只记一次
         bool audioLogged = false;                        // 开始推送 audio 频谱的日志只记一次
@@ -210,12 +224,18 @@ private:
     std::wstring BuildStateJson() const;
     std::wstring BuildPropertiesJson() const;
     std::wstring BuildSystemJson(const core::SystemState& state) const;
-    // 向单个就绪页面发送：state（暂停状态+原因）/ properties（属性值）/ system（系统快照）
+    std::wstring BuildVolumeJson() const;
+    // 向单个就绪页面发送：state（暂停状态+原因）/ properties（属性值）/ system（系统快照）/ volume（音量）
     void SendStateTo(DisplayEntry& entry);
     void SendPropertiesTo(DisplayEntry& entry);
     void SendSystemTo(DisplayEntry& entry);
+    void SendVolumeTo(DisplayEntry& entry);
+    // 挂起/恢复一个条目的 WebView2（暂停时降低内存占用；通过 TrySuspend/Resume + 内存目标级别）
+    void SetEntrySuspended(DisplayEntry& entry, bool suspend);
     // 关闭并释放一个条目的所有 WebView2 资源
     void CloseEntry(DisplayEntry& entry);
+    // 给本进程 WebView2 组合托管的顶层窗口加 WS_EX_TRANSPARENT（鼠标命中穿透到下方桌面）
+    void EnsureBrowserWindowClickThrough();
 
     Microsoft::WRL::ComPtr<ICoreWebView2Environment> env_;  // 浏览器环境（进程内共享）
     bool envRequested_ = false;  // 是否已发起环境创建（防重复）
@@ -227,6 +247,10 @@ private:
     std::size_t activeCount_ = 0;  // 已成功加载页面的显示器数量
     bool paused_ = false;          // 当前暂停状态（跨页面重建保留，页面 ready 时同步）
     std::string pauseReasons_;     // 当前暂停原因 CSV（跨重挂保留；state.reasons 用）
+    int frameLimitFps_ = 30;       // rAF 帧率上限（0=不限；state.fpsLimit 下发）
+    bool hasVolume_ = false;       // 是否收到音量控制（未收到时不向页面发 volume 事件）
+    int volume_ = 100;             // 运行时音量 0..100
+    bool muted_ = false;           // 运行时静音
     // Step 4 权限模型：来自 wallpaper.json permissions（默认全部拒绝）
     bool pointerAllowed_ = false;      // pointer：InputRouter 是否转发鼠标
     bool keyboardAllowed_ = false;     // keyboard：是否转发键盘 + 注入键盘适配脚本
@@ -237,6 +261,8 @@ private:
     core::PropertyValues propertyValues_;  // 最近一次属性值（页面 ready 时补发）
     bool hasSystemState_ = false;      // 是否已有系统状态快照
     core::SystemState lastSystemState_;  // 最近一次系统状态快照（页面 ready 时补发）
+    bool clickThroughLogged_ = false;  // 已记录“WebView2 窗口鼠标穿透”日志
+    ULONGLONG lastClickThroughLogTick_ = 0;  // 重新应用穿透样式时的日志节流
 };
 
 }  // namespace lwp::players

@@ -698,16 +698,20 @@ bool MakeAdHocPackage(const std::filesystem::path& target, bool isDirectory, Wal
         return true;
     }
 
-    // 单个文件：按扩展名判断 web / video
+    // 单个文件：按扩展名判断 web / video / image / gif
     std::wstring ext = target.extension().wstring();
     std::transform(ext.begin(), ext.end(), ext.begin(),
                    [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
     const bool isHtml = (ext == L".html" || ext == L".htm");
     const bool isVideo = (ext == L".mp4" || ext == L".webm" || ext == L".mkv" ||
                           ext == L".mov" || ext == L".m4v" || ext == L".avi");
-    if (!isHtml && !isVideo)
+    const bool isImage = (ext == L".jpg" || ext == L".jpeg" || ext == L".png" ||
+                          ext == L".bmp" || ext == L".tif" || ext == L".tiff");
+    const bool isGif = (ext == L".gif");
+    if (!isHtml && !isVideo && !isImage && !isGif)
     {
-        error = "不支持的壁纸文件类型（仅支持 .html/.htm 或 .mp4/.webm/.mkv/.mov/.m4v/.avi）：" +
+        error = "不支持的壁纸文件类型（支持 .html/.htm、.mp4/.webm/.mkv/.mov/.m4v/.avi、"
+                ".jpg/.jpeg/.png/.bmp/.tif/.tiff、.gif）：" +
                 PathUtf8(target);
         return false;
     }
@@ -715,7 +719,7 @@ bool MakeAdHocPackage(const std::filesystem::path& target, bool isDirectory, Wal
     out.root = target.parent_path();
     out.id = target.stem().wstring();
     out.title = out.id;
-    out.type = isHtml ? L"web" : L"video";
+    out.type = isHtml ? L"web" : isVideo ? L"video" : isGif ? L"gif" : L"image";
     // NormalizeRelativePath 只是统一分隔符/安全检查；文件名本身不含路径分隔符
     if (!NormalizeRelativePath(target.filename().wstring(), out.entry))
     {
@@ -819,7 +823,7 @@ std::filesystem::path DefaultWallpaperPackageDir()
     {
         return {};
     }
-    return std::filesystem::path(modulePath).parent_path() / L"assets" / L"wallpapers" /
+    return std::filesystem::path(modulePath).parent_path() / L"assets" / L"default_wallpapers" /
            L"demo-video";
 }
 

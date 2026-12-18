@@ -1,5 +1,6 @@
 // ============================================================================
-//  players/video/video_player —— mpv 子进程视频播放器（Player 接口的 "video" 实现）
+//  players/video/video_player —— mpv 子进程视频播放器（Player 接口的 "video" 实现；
+//  "gif" 类型动图也复用本播放器循环播放）
 //
 //  为什么用 mpv 子进程而不是把 libmpv 链进本进程：
 //    - 进程隔离：mpv 崩溃/卡死不会拖垮主服务，退出时杀掉子进程即可恢复桌面；
@@ -75,6 +76,10 @@ public:
     void SetPaused(bool paused, std::string_view reason = {}) override;
     bool IsPaused() const override { return paused_; }
 
+    // 运行时音量/静音：向所有 mpv 实例发送 set_property volume/mute；
+    // 未收到过 SetVolume 时保持壁纸包 arguments.muted 的默认行为
+    void SetVolume(int volume, bool muted) override;
+
     // 任一显示器的 mpv 已配置好视频输出（vo-configured=true）即视为有内容生效
     bool HasActiveContent() const override;
 
@@ -85,6 +90,9 @@ private:
         std::atomic<bool> active{false};  // mpv 视频输出是否就绪
         std::atomic<bool> stop{false};    // 通知线程退出
         std::atomic<bool> paused{false};  // 最新暂停状态（连接建立时同步给 mpv）
+        std::atomic<bool> volumeControlled{false};  // 是否由宿主控制音量/静音
+        std::atomic<int> volume{100};               // 运行时音量 0..100
+        std::atomic<bool> muted{true};              // 运行时静音
         HANDLE stopEvent = nullptr;       // 手动重置事件：唤醒等待中的线程
         HANDLE readEvent = nullptr;       // 异步读的完成事件（手动重置）
         HANDLE writeEvent = nullptr;      // 异步写的完成事件（手动重置）
@@ -129,6 +137,9 @@ private:
     std::vector<std::unique_ptr<Entry>> entries_;  // 每台显示器一个 mpv
     std::uint64_t spawnCounter_ = 0;   // 管道名/日志用递增序号
     bool paused_ = false;              // 当前暂停状态（跨重挂保留）
+    bool volumeControlled_ = false;    // 是否由宿主控制音量/静音
+    int volume_ = 100;                 // 运行时音量 0..100
+    bool muted_ = false;               // 运行时静音
 };
 
 }  // namespace lwp::players

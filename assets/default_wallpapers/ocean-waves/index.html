@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020611; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0;
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  resize();
+  const props = { color: '#2f7cff', layers: 5, speed: 1.0 };
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 255, 255];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function mixRgb(a, b, t) {
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+  }
+  function rgbStr(c, alpha) {
+    return alpha === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+  function hexToRgba(hex, alpha) { return rgbStr(hexToRgb(hex), alpha); }
+  function mixHex(a, b, t) { return rgbStr(mixRgb(hexToRgb(a), hexToRgb(b), t)); }
+  let hostPaused = false;
+  function onPropsChanged() {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+
+  const layers = [
+    { y: 0.44, amp: 0.055, k: 0.010, speed: 0.55, phase: 0.0, top: '#0a1a3d', bottom: '#061530' },
+    { y: 0.52, amp: 0.065, k: 0.013, speed: 0.72, phase: 1.2, top: '#0f2c63', bottom: '#082052' },
+    { y: 0.61, amp: 0.070, k: 0.009, speed: 0.88, phase: 2.4, top: '#15418f', bottom: '#0b2c6b' },
+    { y: 0.71, amp: 0.075, k: 0.012, speed: 1.05, phase: 3.1, top: '#1e5cc4', bottom: '#0f3d8f' },
+    { y: 0.81, amp: 0.080, k: 0.008, speed: 1.22, phase: 4.3, top: '#2f7cff', bottom: '#164cb0' },
+    { y: 0.90, amp: 0.070, k: 0.011, speed: 1.40, phase: 5.2, top: '#4a97ff', bottom: '#1d5cd0' },
+    { y: 0.98, amp: 0.055, k: 0.014, speed: 1.60, phase: 0.8, top: '#7dbcff', bottom: '#2a6fe6' },
+  ];
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt * Math.max(0.05, Number(props.speed) || 1);
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+
+    // 夜空
+    const sky = ctx.createLinearGradient(0, 0, 0, h);
+    sky.addColorStop(0, '#02040c');
+    sky.addColorStop(0.34, '#061531');
+    sky.addColorStop(0.46, '#0d2b5c');
+    sky.addColorStop(1, '#061530');
+    ctx.fillStyle = sky;
+    ctx.fillRect(0, 0, w, h);
+
+    // 月亮 + 光晕
+    const mx = w * 0.78;
+    const my = h * 0.20;
+    const mr = Math.min(w, h) * 0.075;
+    const halo = ctx.createRadialGradient(mx, my, mr * 0.4, mx, my, mr * 5);
+    halo.addColorStop(0, 'rgba(180,220,255,0.36)');
+    halo.addColorStop(1, 'rgba(180,220,255,0)');
+    ctx.fillStyle = halo;
+    ctx.fillRect(0, 0, w, h);
+    ctx.fillStyle = '#e8f2ff';
+    ctx.beginPath();
+    ctx.arc(mx, my, mr, 0, Math.PI * 2);
+    ctx.fill();
+
+    // 星星
+    for (let i = 0; i < 70; i++) {
+      const sx = (Math.sin(i * 53.1) * 0.5 + 0.5) * w;
+      const sy = (Math.sin(i * 17.9) * 0.5 + 0.5) * h * 0.42;
+      ctx.globalAlpha = 0.25 + 0.45 * Math.abs(Math.sin(t * 0.9 + i * 0.7));
+      ctx.fillStyle = '#dbeafe';
+      const s = Math.max(1, Math.round(Math.min(w, h) * 0.002));
+      ctx.fillRect(sx, sy, s, s);
+    }
+    ctx.globalAlpha = 1;
+
+    // 波浪（层数 2..7 从预置层里均匀取样；颜色由主色调派生）
+    const base = hexToRgb(props.color || '#2f7cff');
+    const layerCount = Math.max(2, Math.min(7, Math.round(Number(props.layers) || 5)));
+    for (let li = 0; li < layerCount; li++) {
+      const idx = Math.round(li * (layers.length - 1) / Math.max(1, layerCount - 1));
+      const L = layers[idx];
+      const f = layerCount > 1 ? li / (layerCount - 1) : 0;
+      const topC = mixRgb(mixRgb([4, 14, 40], base, 0.35 + f * 0.55), [210, 235, 255], f * 0.16);
+      const botC = mixRgb([3, 12, 34], base, 0.22 + f * 0.45);
+      const grad = ctx.createLinearGradient(0, h * (L.y - L.amp), 0, h);
+      grad.addColorStop(0, rgbStr(topC));
+      grad.addColorStop(1, rgbStr(botC));
+      ctx.fillStyle = grad;
+      ctx.beginPath();
+      ctx.moveTo(0, h);
+      const steps = 72;
+      for (let i = 0; i <= steps; i++) {
+        const x = (i / steps) * w;
+        const y = h * L.y
+          + Math.sin(x * L.k + t * L.speed * 1.6 + L.phase) * h * L.amp
+          + Math.sin(x * L.k * 2.3 - t * L.speed * 1.1 + L.phase * 1.7) * h * L.amp * 0.42;
+        ctx.lineTo(x, y);
+      }
+      ctx.lineTo(w, h);
+      ctx.closePath();
+      ctx.fill();
+
+      // 浪尖高光
+      ctx.strokeStyle = 'rgba(160,210,255,0.30)';
+      ctx.lineWidth = Math.max(1, Math.min(w, h) * 0.0025);
+      ctx.beginPath();
+      for (let i = 0; i <= steps; i++) {
+        const x = (i / steps) * w;
+        const y = h * L.y
+          + Math.sin(x * L.k + t * L.speed * 1.6 + L.phase) * h * L.amp
+          + Math.sin(x * L.k * 2.3 - t * L.speed * 1.1 + L.phase * 1.7) * h * L.amp * 0.42;
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+    }
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

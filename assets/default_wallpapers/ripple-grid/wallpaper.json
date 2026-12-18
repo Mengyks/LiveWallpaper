@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "id": "ripple-grid",
+  "title": "涟漪网格",
+  "type": "web",
+  "entry": "index.html",
+  "permissions": ["pointer"],
+  "properties": {
+    "color": { "type": "color", "label": "网格颜色", "default": "#58a6ff" },
+    "spacing": {
+      "type": "dropdown",
+      "label": "网格间距",
+      "options": [
+        { "label": "紧凑", "value": "tight" },
+        { "label": "标准", "value": "normal" },
+        { "label": "宽松", "value": "wide" }
+      ],
+      "default": "normal"
+    },
+    "waveSpeed": { "type": "slider", "label": "波动速度", "min": 0.2, "max": 2.0, "step": 0.05, "default": 1.0 }
+  }
+}

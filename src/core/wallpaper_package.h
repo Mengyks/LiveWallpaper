@@ -8,7 +8,7 @@
 //      "version": 1,                  // 必填，包格式版本（当前仅支持 1）
 //      "id": "demo-video",            // 必填，唯一标识
 //      "title": "演示视频壁纸",        // 可选，展示名（缺省用 id）
-//      "type": "web",                 // 必填，播放器类型：web / video（后续 scene）
+//      "type": "web",                 // 必填，播放器类型：web / video / image / gif（后续 scene）
 //      "entry": "index.html",         // 必填，入口文件（包内相对路径）
 //      "thumbnail": "thumb.png",      // 可选，预览图（壁纸库用）
 //      "requiredFiles": ["video.mp4"],// 可选，入口之外的必需文件（缺失则校验失败）
@@ -38,6 +38,8 @@
 //  兼容旧的 --wallpaper / LWP_WALLPAPER 用法（没有 wallpaper.json 时自动推断为临时包）：
 //    - 单个 HTML 文件         → type=web，root=文件所在目录，entry=文件名
 //    - 单个视频文件(.mp4 等)  → type=video，root=文件所在目录，entry=文件名
+//    - 单个静态图片(.jpg 等)  → type=image，root=文件所在目录，entry=文件名
+//    - 单个动图(.gif)         → type=gif，root=文件所在目录，entry=文件名
 //    - 目录（无 wallpaper.json 但有 index.html）→ type=web，entry=index.html
 //
 //  路径安全：entry / thumbnail / requiredFiles 必须是包内相对路径，
@@ -108,7 +110,7 @@ struct WallpaperPackage
 bool LoadWallpaperPackage(const std::filesystem::path& input, WallpaperPackage& out,
                           std::string& error);
 
-// 默认壁纸包目录：<exe 所在目录>\assets\wallpapers\demo-video
+// 默认壁纸包目录：<exe 所在目录>\assets\default_wallpapers\demo-video
 // 获取失败（极少见）返回空路径。
 std::filesystem::path DefaultWallpaperPackageDir();
 

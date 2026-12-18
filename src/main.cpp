@@ -41,8 +41,12 @@
 
 #include "common/log.h"
 #include "core/app.h"
+#include "player_host/player_host.h"
 
 #include <windows.h>
+#include <shellapi.h>
+
+#include <string>
 
 // Windows 桌面程序的入口。参数：
 //   instance : 当前进程的实例句柄（注册窗口类/创建窗口时要用到）
@@ -59,14 +63,54 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     //    DirectComposition、WebView2 的异步回调都依赖 COM；必须在主线程调用。
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
 
-    // 3) 日志：写 %LOCALAPPDATA%\LiveWallpaper\logs\app.log
-    //    Init 内部会创建目录、必要时轮转旧日志；Shutdown 关闭文件。
-    lwp::log::Init();
+    // 3) 标准句柄（核心与 UI / 播放器子进程之间的 IPC 管道）不应再被更下层的子进程
+    //    继承（否则 mpv/WebView2 会持有管道写端，导致父进程无法靠管道关闭检测退出）
+    for (const DWORD stdId : {STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE})
+    {
+        const HANDLE handle = GetStdHandle(stdId);
+        if (handle && handle != INVALID_HANDLE_VALUE)
+        {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 
-    // 4) 进入主服务（内部包含消息循环，返回时表示程序要退出了）
-    const int exitCode = lwp::core::RunApp(instance);
+    // 4) 命令行参数：
+    //    --managed      ：由 MSLiveWallpaper UI 启动并接管（核心壁纸服务模式）
+    //    --player-host  ：播放器子进程模式（由核心启动，内部运行 WebView2/mpv 播放器）
+    bool managed = false;
+    bool playerHost = false;
+    int argc = 0;
+    if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc))
+    {
+        for (int i = 1; i < argc; ++i)
+        {
+            if (std::wstring(argv[i]) == L"--managed")
+            {
+                managed = true;
+            }
+            else if (std::wstring(argv[i]) == L"--player-host")
+            {
+                playerHost = true;
+            }
+        }
+        LocalFree(argv);
+    }
 
-    // 5) 收尾：关闭日志、反初始化 COM
+    // 5) 日志：核心写 %LOCALAPPDATA%\LiveWallpaper\logs\app.log；
+    //    播放器子进程写 player.log（并通过日志旁路转发给核心，统一写入 app.log）
+    int exitCode = 0;
+    if (playerHost)
+    {
+        lwp::log::InitForAppFile(L"LiveWallpaper", L"player.log");
+        exitCode = lwp::player_host::RunPlayerHost(instance);
+    }
+    else
+    {
+        lwp::log::Init();
+        exitCode = lwp::core::RunApp(instance, managed);
+    }
+
+    // 6) 收尾：关闭日志、反初始化 COM
     lwp::log::Shutdown();
     CoUninitialize();
     return exitCode;

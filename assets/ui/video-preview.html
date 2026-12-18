@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>MSLiveWallpaper Video Preview</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
+    video {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <!-- video 类型壁纸包的实时预览页：把入口视频静音循环铺满预览框。
+       暂停/恢复由宿主注入的预览桥接脚本统一处理（暂停时 video.pause()，恢复时 video.play()）。 -->
+  <video id="video" muted playsinline autoplay loop preload="auto"></video>
+  <script>
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const src = params.get('src') || '';
+      const video = document.getElementById('video');
+      if (src) {
+        video.src = src;
+        video.play().catch(() => {});
+      }
+    })();
+  </script>
+</body>
+</html>

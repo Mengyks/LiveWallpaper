@@ -4,6 +4,8 @@
 //  当前支持的类型：
 //    "web"   → WebPlayer（WebView2 composition hosting，HTML/CSS/JS/视频页面）
 //    "video" → VideoPlayer（mpv 子进程 --wid 渲染，本地视频文件）
+//    "gif"   → VideoPlayer（复用 mpv 循环播放动图）
+//    "image" → PicturePlayer（IDesktopWallpaper 设置系统桌面壁纸，静态图片）
 //  后续 "scene" 等类型在这里注册即可，App 不需要改动。
 // ============================================================================
 

@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #03050b; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0;
+  const pointer = { x: 0.5, y: 0.5, active: false };
+
+  const props = { speed: 1.0, color1: '#35f2b0', color2: '#4d7cff' };
+  let hostPaused = false;
+  function onPropsChanged() {}
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  addEventListener('pointermove', (e) => {
+    pointer.x = e.clientX / Math.max(1, innerWidth);
+    pointer.y = e.clientY / Math.max(1, innerHeight);
+    pointer.active = true;
+  });
+  addEventListener('pointerleave', () => { pointer.active = false; });
+  resize();
+
+  function drawBand(offset, amp, phase, color, alpha) {
+    const grad = ctx.createLinearGradient(0, 0, 0, h);
+    grad.addColorStop(0, color);
+    grad.addColorStop(0.5, color);
+    grad.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    const steps = 56;
+    for (let i = 0; i <= steps; i++) {
+      const x = (i / steps) * w;
+      const y = h * (0.34 + offset)
+        + Math.sin(i * 0.35 + t * 0.7 + phase) * h * amp * 0.5
+        + Math.sin(i * 0.12 - t * 0.4 + phase * 2.1) * h * amp
+        + (pointer.active ? (pointer.y - 0.5) * h * 0.09 * Math.sin(i * 0.2 + t + phase) : 0);
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fill();
+  }
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt * Math.max(0.05, Number(props.speed) || 1);
+    const colors = [props.color1 || '#35f2b0', props.color2 || '#4d7cff', '#a855f7'];
+
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#03050b');
+    bg.addColorStop(0.6, '#071126');
+    bg.addColorStop(1, '#05070f');
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    for (let i = 0; i < 90; i++) {
+      const sx = (Math.sin(i * 91.7) * 0.5 + 0.5) * w;
+      const sy = (Math.sin(i * 37.3) * 0.5 + 0.5) * h * 0.62;
+      ctx.globalAlpha = 0.2 + 0.35 * Math.abs(Math.sin(t * 0.8 + i * 1.3));
+      ctx.fillStyle = '#dbeafe';
+      const s = Math.max(1, Math.round(Math.min(w, h) * 0.0025));
+      ctx.fillRect(sx, sy, s, s);
+    }
+
+    ctx.globalCompositeOperation = 'lighter';
+    drawBand(0.12, 0.16, 0.0, colors[0], 0.32);
+    drawBand(0.22, 0.13, 1.7, colors[1], 0.28);
+    drawBand(0.32, 0.11, 3.4, colors[2], 0.22);
+    ctx.globalCompositeOperation = 'source-over';
+
+    if (pointer.active) {
+      const g = ctx.createRadialGradient(pointer.x * w, pointer.y * h, 0, pointer.x * w, pointer.y * h, h * 0.5);
+      g.addColorStop(0, 'rgba(53,242,176,0.14)');
+      g.addColorStop(1, 'rgba(53,242,176,0)');
+      ctx.fillStyle = g;
+      ctx.fillRect(0, 0, w, h);
+    }
+
+    const vg = ctx.createRadialGradient(w / 2, h / 2, h * 0.2, w / 2, h / 2, h * 0.95);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.55)');
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, w, h);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

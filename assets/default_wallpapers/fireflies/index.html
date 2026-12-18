@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #030806; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0, dpr = 1;
+  const pointer = { x: -999, y: -999, active: false };
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 255, 255];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function mixRgb(a, b, t) {
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+  }
+  function rgbStr(c, alpha) {
+    return alpha === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+  function hexToRgba(hex, alpha) { return rgbStr(hexToRgb(hex), alpha); }
+  function mixHex(hexA, hexB, t) { return rgbStr(mixRgb(hexToRgb(hexA), hexToRgb(hexB), t)); }
+
+  const props = { count: 60, color: '#ffd166', glow: 1.0 };
+  let hostPaused = false;
+  function onPropsChanged() {}
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+
+  function makeFly() {
+    return {
+      x: Math.random(), y: Math.random(),
+      vx: (Math.random() - 0.5) * 0.02,
+      vy: (Math.random() - 0.5) * 0.02,
+      phase: Math.random() * 6.283,
+      size: 1.4 + Math.random() * 2.2,
+    };
+  }
+  const flies = [];
+  onPropsChanged = function () {
+    const want = Math.max(1, Math.min(200, Math.round(Number(props.count) || 60)));
+    while (flies.length < want) flies.push(makeFly());
+    if (flies.length > want) flies.length = want;
+  };
+  onPropsChanged();
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  addEventListener('pointermove', (e) => {
+    pointer.x = e.clientX * dpr;
+    pointer.y = e.clientY * dpr;
+    pointer.active = true;
+  });
+  addEventListener('pointerleave', () => { pointer.active = false; });
+  resize();
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt;
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+    const base = hexToRgb(props.color || '#ffd166');
+    const hot = mixRgb(base, [255, 255, 255], 0.65);
+    const glowScale = Math.max(0.1, Number(props.glow) || 1);
+
+    const bg = ctx.createLinearGradient(0, 0, 0, h);
+    bg.addColorStop(0, '#020604');
+    bg.addColorStop(0.55, '#06140d');
+    bg.addColorStop(1, '#030806');
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    // 远处树林剪影
+    ctx.fillStyle = 'rgba(4, 16, 10, 0.9)';
+    ctx.beginPath();
+    ctx.moveTo(0, h);
+    for (let i = 0; i <= 30; i++) {
+      const x = (i / 30) * w;
+      const y = h * (0.78 + 0.08 * Math.sin(i * 1.9) + 0.05 * Math.sin(i * 4.7));
+      ctx.lineTo(x, y);
+    }
+    ctx.lineTo(w, h);
+    ctx.closePath();
+    ctx.fill();
+
+    ctx.globalCompositeOperation = 'lighter';
+    for (const f of flies) {
+      f.phase += dt * (0.6 + (f.size - 1.4) * 0.2);
+      const px = f.x * w;
+      const py = f.y * h;
+      let ax = Math.cos(f.phase * 1.3) * 0.012;
+      let ay = Math.sin(f.phase * 1.7) * 0.012;
+      if (pointer.active) {
+        const dx = pointer.x - px;
+        const dy = pointer.y - py;
+        const dist = Math.hypot(dx, dy) + 1;
+        const pull = Math.min(1, 220 / dist) * 0.0009;
+        ax += dx * pull;
+        ay += dy * pull;
+      }
+      f.vx = (f.vx + ax) * 0.992;
+      f.vy = (f.vy + ay) * 0.992;
+      f.x += f.vx * dt * 60;
+      f.y += f.vy * dt * 60;
+      if (f.x < -0.02) f.x = 1.02;
+      if (f.x > 1.02) f.x = -0.02;
+      if (f.y < -0.02) f.y = 1.02;
+      if (f.y > 1.02) f.y = -0.02;
+
+      const blink = 0.35 + 0.65 * (0.5 + 0.5 * Math.sin(f.phase * 2.1 + t));
+      const size = f.size * dpr;
+      const radius = size * 9 * glowScale;
+      const g = ctx.createRadialGradient(f.x * w, f.y * h, 0, f.x * w, f.y * h, radius);
+      g.addColorStop(0, rgbStr(hot, Number((0.85 * blink).toFixed(3))));
+      g.addColorStop(0.22, rgbStr(base, Number((0.55 * blink).toFixed(3))));
+      g.addColorStop(1, rgbStr(base, 0));
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(f.x * w, f.y * h, radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.fillStyle = rgbStr(hot, Number((0.9 * blink).toFixed(3)));
+      ctx.fillRect(f.x * w - size / 2, f.y * h - size / 2, size, size);
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

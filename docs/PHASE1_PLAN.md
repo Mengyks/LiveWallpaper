@@ -206,10 +206,17 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - **设置/自启动/单实例**：HKCU Run、单实例互斥量、日志导出等 Phase 4 内容可逐步并入。
 
 **验收标准**
-- [ ] UI 独立进程可启停壁纸、切换壁纸包、修改属性并实时生效。
-- [ ] 杀掉播放器子进程后核心能检测到并恢复/回退演示动画，其他显示器不受影响。
-- [ ] 壁纸库支持导入本地包并持久化；重启软件恢复上次壁纸。
+- [x] UI 独立进程可启停壁纸、切换壁纸包、修改属性并实时生效。
+- [x] 杀掉播放器子进程后核心能检测到并恢复/回退演示动画，其他显示器不受影响。（本机单屏验证 player-host 强杀恢复；多屏待实测）
+- [x] 壁纸库支持导入本地包并持久化；重启软件恢复上次壁纸。
 - [ ] 多显示器与系统事件（锁屏/解锁、睡眠唤醒、分辨率变化、虚拟桌面、关闭桌面图标）在可用硬件上补测并记录。
+
+**落地情况（2026-12-17 更新）**：
+- **UI 独立进程 + IPC**：`MSLiveWallpaper.exe` 与核心 `LiveWallpaper.exe --managed` 已通过 stdin/stdout JSON 行 IPC 整合（4.19~4.20、4.23~4.25），验证项 1、3 已通过。
+- **播放器子进程隔离（4.26）**：`LiveWallpaper.exe --player-host` PlayerHost 子进程 + 核心 `RemotePlayer` 代理（IPC、作业对象、崩溃检测、500ms→5s 退避重启、状态重同步、连续 5 次异常回退演示动画）；web/video/gif/image 均已在子进程内验证，强杀 player-host 后核心检测并在约 0.8s 内重启恢复（视频/Web/图片/输入/音频/属性/暂停/桌面重建/退出清理全部验证）；验证项 2 已通过（多显示器仍单屏环境未实测）。详见 `docs/UI_PROTOTYPE.md` 6.4。
+- **预览加载修复（4.27）**：关闭 WebView2 SmartScreen 导航节流 + 修复 UI WebView2 释放重建后的预览虚拟主机映射；预览 iframe 加载由 ~2020ms 降至 ~18–72ms，隐藏 10 秒重建后仍正常。详见 `docs/UI_PROTOTYPE.md` 6.4。
+- **UI 增强（4.28）**：壁纸收藏（`favorites` 置顶）、卡片删除（确认后物理删除；当前壁纸自动切换/回退后再删）、文件拖放导入（WebView2 `postMessageWithAdditionalObjects` 真实路径）、主题适配品牌图标与多尺寸 `.exe` 图标、卡片网格去预留黑框/悬停底部名称浮层/选中微放大。
+- **剩余**：zip 导入/导出、规则/热键/暂停设置界面、多屏与系统事件补测、播放器子进程心跳/双显卡适配器核查。
 
 ---
 
@@ -219,7 +226,7 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - 日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；新功能的关键节点、失败原因、重试节流都要写日志；日志文件不入库。
 - 兜底原则：任何新 Player/服务失败都不能弄坏桌面——回退演示动画或关闭对应功能；桌面挂载失败由看门狗重试；退出必须恢复 `DefView + WorkerW` 结构。
 - 安全原则：任意第三方 HTML 视为不可信；虚拟主机仅映射壁纸包目录；默认拒绝新窗口/外部导航/文件选择/麦克风；权限来自 manifest 并可在未来 UI 中关闭；不记录用户按键或麦克风内容。
-- 公开仓库脱敏：不提交个人账号、私人邮箱、本机用户目录路径；`third_party/`、`build/`、`.vscode/c_cpp_properties.json`、`assets/wallpapers/**/*.mp4|webm`、`/test_resource/` 均不入库；提交作者使用 GitHub noreply 邮箱。
+- 公开仓库脱敏：不提交个人账号、私人邮箱、本机用户目录路径；`third_party/`、`build/`、`.vscode/c_cpp_properties.json`、`assets/default_wallpapers/**/*.mp4|webm`、`/wallpapers/`、`/test_resource/` 均不入库；提交作者使用 GitHub noreply 邮箱。
 - 本机验证方式：日志（UTF-8）+ Win+D 截图/像素采样 + `WM_HOTKEY` 注入（本机 `Ctrl+Alt+Q` 被外部程序占用返回 1409，其余热键通常可用）；不擅自做真实锁屏/睡眠/改分辨率测试；多屏因硬件受限暂缓。
 - 每一步完成后：更新 HANDOFF.md（已完成内容、验证记录、已知问题、路线图勾选）、README.md（对外用法）、必要时补充代码中文注释；做脱敏扫描；`git commit` 并 `git push origin main`。
 

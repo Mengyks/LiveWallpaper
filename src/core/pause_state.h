@@ -3,7 +3,7 @@
 //
 //  背景：壁纸暂停不再只由手动热键控制，而可能同时来自多个原因：
 //    - User          ：Ctrl+Alt+P 手动暂停
-//    - Fullscreen    ：前台全屏应用（游戏/全屏视频）
+//    - Fullscreen    ：前台全屏/最大化/大面积遮挡应用（覆盖整屏或 ≥85% 显示器面积）
 //    - Battery       ：电池供电（未接电源）
 //    - Locked        ：会话锁定/锁屏
 //    - RemoteSession ：远程桌面会话
@@ -26,7 +26,7 @@ namespace lwp::core {
 enum class PauseReason : std::uint32_t
 {
     User = 1u << 0,           // Ctrl+Alt+P 手动暂停
-    Fullscreen = 1u << 1,     // 前台全屏应用
+    Fullscreen = 1u << 1,     // 前台全屏/最大化/大面积遮挡应用
     Battery = 1u << 2,        // 电池供电（未接电源）
     Locked = 1u << 3,         // 会话锁定/锁屏
     RemoteSession = 1u << 4,  // 远程桌面会话

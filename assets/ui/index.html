@@ -1,0 +1,240 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>MSLiveWallpaper</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <!-- 收藏四角星渐变（卡片左上角收藏按钮引用 #favStarGradient） -->
+  <svg width="0" height="0" aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden">
+    <defs>
+      <linearGradient id="favStarGradient" x1="0%" y1="0%" x2="100%" y2="100%">
+        <stop offset="0%" stop-color="#4f8cff"/>
+        <stop offset="38%" stop-color="#6d7cff"/>
+        <stop offset="68%" stop-color="#b06cff"/>
+        <stop offset="100%" stop-color="#ff7ac8"/>
+      </linearGradient>
+    </defs>
+  </svg>
+  <div class="app">
+    <!-- 顶部：软件设置栏位（设置/导入） + 软件名称 -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="topbar-caption">软件设置</span>
+        <button class="btn btn-top" id="btnSettings" type="button" title="打开设置">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 3h12v2H2zM2 7h12v2H2zM2 11h12v2H2z"/></svg>
+          <span>设置</span>
+        </button>
+        <button class="btn btn-top" id="btnImport" type="button" title="导入壁纸文件（图片 / 动图 / 视频 / HTML）">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v8M4.5 5.5 8 2l3.5 3.5M2 10v4h12v-4" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>
+          <span>导入</span>
+        </button>
+      </div>
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">MSLiveWallpaper</span>
+        <span class="brand-sub">UI PROTOTYPE · 0.1.0</span>
+      </div>
+    </header>
+
+    <main class="main">
+      <!-- 左侧：过滤栏 -->
+      <aside class="panel filters">
+        <div class="panel-head">
+          <span class="panel-title">过滤栏</span>
+          <span class="panel-sub">FILTER</span>
+        </div>
+        <div class="filter-list" id="filterList" role="group" aria-label="壁纸类型过滤"></div>
+        <div class="filter-foot">
+          <div class="filter-foot-row"><span>匹配壁纸</span><span class="mono" id="filterMatchCount">0</span></div>
+          <div class="filter-foot-row"><span>壁纸总数</span><span class="mono" id="filterTotalCount">0</span></div>
+        </div>
+      </aside>
+
+      <!-- 中间：搜索/排序 + 壁纸网格 + 分页（支持文件拖放导入） -->
+      <section class="panel library" id="libraryPanel">
+        <div class="toolbar">
+          <div class="search-box">
+            <svg class="search-icon" viewBox="0 0 16 16" aria-hidden="true"><circle cx="7" cy="7" r="4.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M10.5 10.5 14 14" stroke="currentColor" stroke-width="1.6"/></svg>
+            <input id="searchInput" type="text" placeholder="搜索壁纸名称 / ID" autocomplete="off" spellcheck="false">
+            <button class="search-clear" id="searchClear" type="button" title="清空搜索" hidden>×</button>
+          </div>
+          <div class="sort-box">
+            <label class="sort-label" for="sortSelect">排序</label>
+            <select id="sortSelect" title="排序方式">
+              <option value="added">添加时间</option>
+              <option value="name">名称</option>
+              <option value="type">类型</option>
+            </select>
+            <button class="icon-btn" id="sortDir" type="button" title="切换升序/降序">↓</button>
+          </div>
+        </div>
+
+        <div class="grid-scroll" id="gridScroll">
+          <div class="wallpaper-grid" id="grid"></div>
+          <div class="empty-state" id="emptyState" hidden>
+            <div class="empty-mark">∅</div>
+            <div class="empty-title">没有符合条件的壁纸</div>
+            <div class="empty-desc">调整搜索关键词或过滤条件，或点击左上角「导入」/ 将图片、动图、视频、HTML 文件拖放到此处。</div>
+          </div>
+        </div>
+
+        <div class="drop-overlay" id="dropOverlay" hidden>
+          <div class="drop-overlay-inner">
+            松开以导入壁纸
+            <small>支持 图片 / 动图 / 视频 / HTML 文件</small>
+          </div>
+        </div>
+
+        <div class="pagination" id="pagination">
+          <span class="page-info" id="pageInfo">第 1 / 1 页 · 共 0 项</span>
+          <div class="pager" id="pager"></div>
+        </div>
+      </section>
+
+      <!-- 右侧：预览壁纸 + 设置内容（仅选中显示） + 应用/取消 -->
+      <aside class="panel preview-panel">
+        <div class="panel-head">
+          <span class="panel-title">预览壁纸</span>
+          <span class="panel-sub">PREVIEW</span>
+        </div>
+        <div class="preview-media live-media" id="previewMedia">
+          <div class="media-placeholder">
+            <span class="media-placeholder-mark">▣</span>
+            <span>从壁纸库中选择一张壁纸</span>
+          </div>
+        </div>
+        <div class="preview-meta" id="previewMeta">
+          <div class="preview-title muted">未选中壁纸</div>
+        </div>
+
+        <div class="preview-settings" id="previewSettings" hidden>
+          <div class="section-label">设置内容 <span class="panel-sub">PROPERTIES</span></div>
+          <div class="settings-controls" id="settingsControls"></div>
+        </div>
+
+        <div class="preview-actions">
+          <button class="btn btn-primary" id="btnApply" type="button" disabled>应用</button>
+          <button class="btn" id="btnCancel" type="button" disabled>取消</button>
+        </div>
+      </aside>
+    </main>
+
+    <!-- 底部：当前壁纸预览图 + 设置面板（快速控制） -->
+    <footer class="panel current-bar">
+      <div class="current-preview">
+        <div class="current-thumb live-media" id="currentThumb">
+          <div class="media-placeholder small"><span>无</span></div>
+        </div>
+        <div class="current-info">
+          <div class="section-label">当前壁纸预览图</div>
+          <div class="current-title" id="currentTitle">—</div>
+          <div class="current-status" id="currentStatus">—</div>
+        </div>
+      </div>
+      <div class="current-controls">
+        <div class="section-label">设置面板 <span class="panel-sub">QUICK CONTROL</span></div>
+        <div class="control-row">
+          <button class="btn btn-pause" id="btnPause" type="button">
+            <span class="btn-glyph" id="pauseGlyph"></span><span id="pauseLabel">暂停壁纸</span>
+          </button>
+          <div class="volume-wrap">
+            <label class="ctrl-label" for="volumeSlider">音量</label>
+            <input type="range" id="volumeSlider" min="0" max="100" step="1" value="80">
+            <span class="ctrl-value mono" id="volumeValue">80%</span>
+            <button class="btn btn-mute" id="btnMute" type="button">静音</button>
+          </div>
+          <div class="hotkey-hint" id="hotkeyHint">Ctrl+Alt+P 暂停 · Ctrl+Alt+M 静音</div>
+        </div>
+      </div>
+    </footer>
+  </div>
+
+  <!-- 设置弹窗 -->
+  <div class="modal-backdrop" id="settingsModal" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+      <div class="modal-head">
+        <span id="settingsTitle">软件设置</span>
+        <button class="icon-btn" id="settingsClose" type="button" title="关闭">×</button>
+      </div>
+      <div class="modal-body">
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">主题外观</div>
+            <div class="setting-desc">支持深色与亮色背景；所有区域与预览图均为直角矩形。</div>
+          </div>
+          <div class="segmented" id="themeSeg">
+            <button type="button" data-theme="light">亮色</button>
+            <button type="button" data-theme="dark">深色</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">开机自启动</div>
+            <div class="setting-desc">登录 Windows 后自动在后台启动 MSLiveWallpaper（主窗口隐藏到托盘，自动恢复上次应用的桌面壁纸）。写入当前用户注册表启动项，无需管理员权限。</div>
+          </div>
+          <label class="toggle-control" for="chkAutostart">
+            <input type="checkbox" id="chkAutostart">
+            <span class="toggle-box"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 8.5 6 12l7.5-8" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="square"/></svg></span>
+            <span class="toggle-text" id="autostartState">已关闭</span>
+          </label>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">壁纸帧率上限</div>
+            <div class="setting-desc">限制 Web 壁纸动画与预览 iframe 的 requestAnimationFrame 最高帧率（默认 30fps；165Hz 屏上约 27.5–29fps 为 vsync 取整）。视频 / GIF 保持自身帧率；暂停时仍冻结动画；「不限」关闭节流。</div>
+          </div>
+          <div class="segmented" id="fpsSeg">
+            <button type="button" data-fps="15">15</button>
+            <button type="button" data-fps="24">24</button>
+            <button type="button" data-fps="30">30</button>
+            <button type="button" data-fps="60">60</button>
+            <button type="button" data-fps="0">不限</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">壁纸库</div>
+            <div class="setting-desc" id="libraryDesc">—</div>
+          </div>
+          <div class="setting-actions">
+            <button class="btn" id="btnChangeLibrary" type="button">更改存储位置…</button>
+            <button class="btn" id="btnImportFolder" type="button">导入壁纸包文件夹…</button>
+            <button class="btn" id="btnOpenLibrary" type="button">打开壁纸库目录</button>
+            <button class="btn" id="btnRescan" type="button">重新扫描</button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">托盘与快捷键</div>
+            <div class="setting-desc">关闭主窗口时程序隐藏到任务栏托盘。右键托盘图标可打开主界面、暂停/继续当前壁纸、静音、调节音量、切换壁纸。全局快捷键：Ctrl+Alt+P 暂停/继续，Ctrl+Alt+M 静音（被其他程序占用时自动失效）。</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">缩略图</div>
+            <div class="setting-desc">壁纸包内自带 thumbnail 时直接使用（光栅图仅缩放缓存一次）；没有时自动截取壁纸画面生成 480px 宽的低内存 JPEG 缩略图并缓存。</div>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-main">
+            <div class="setting-name">关于</div>
+            <div class="setting-desc" id="aboutText">MSLiveWallpaper 0.1.0 · UI 原型</div>
+          </div>
+          <div class="setting-actions">
+            <button class="btn btn-danger" id="btnQuit" type="button">退出程序</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="context-menu" id="contextMenu" hidden></div>
+
+  <div class="toast-host" id="toastHost" aria-live="polite"></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

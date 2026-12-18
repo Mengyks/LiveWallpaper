@@ -1,0 +1,124 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #020604; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  const glyphs = 'ｱｲｳｴｵｶｷｸｹｺｻｼｽｾｿﾀﾁﾂﾃﾄﾅﾆﾇﾈﾉﾊﾋﾌﾍﾎﾏﾐﾑﾒﾓﾔﾕﾖﾗﾘﾙﾚﾛﾜﾝ0123456789ABCDEF<>/\\[]{}';
+  const fade = 'rgba(2, 6, 4, 0.09)';
+  let w = 0, h = 0, cols = 0;
+  let drops = [];
+  let speeds = [];
+  let last = 0;
+  let step = 16;
+  function hexToRgb(hex) {
+    const m = /^#?([0-9a-fA-F]{6})$/.exec(String(hex || '').trim());
+    if (!m) return [255, 255, 255];
+    const v = parseInt(m[1], 16);
+    return [(v >> 16) & 255, (v >> 8) & 255, v & 255];
+  }
+  function mixRgb(a, b, t) {
+    return [Math.round(a[0] + (b[0] - a[0]) * t), Math.round(a[1] + (b[1] - a[1]) * t), Math.round(a[2] + (b[2] - a[2]) * t)];
+  }
+  function rgbStr(c, alpha) {
+    return alpha === undefined ? `rgb(${c[0]},${c[1]},${c[2]})` : `rgba(${c[0]},${c[1]},${c[2]},${alpha})`;
+  }
+  function hexToRgba(hex, alpha) { return rgbStr(hexToRgb(hex), alpha); }
+  function mixHex(hexA, hexB, t) { return rgbStr(mixRgb(hexToRgb(hexA), hexToRgb(hexB), t)); }
+
+  const props = { color: '#39ff88', speed: 1.0, fontSize: 16 };
+  let hostPaused = false;
+  function onPropsChanged() {}
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+
+  onPropsChanged = function () {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    const want = Math.max(8, Number(props.fontSize) || 16) * dpr;
+    if (Math.abs(want - step) > 0.01) {
+      step = want;
+      resize();
+    }
+  };
+
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    step = Math.max(8, Number(props.fontSize) || 16) * dpr;
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+    cols = Math.max(1, Math.ceil(w / step));
+    drops = Array.from({ length: cols }, () => Math.random() * -40);
+    speeds = Array.from({ length: cols }, () => 0.6 + Math.random() * 1.1);
+    ctx.fillStyle = '#020604';
+    ctx.fillRect(0, 0, w, h);
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  // 键盘权限开启时：按键让雨滴短暂提速（演示 host 注入的 DOM KeyboardEvent，isTrusted=false）
+  addEventListener('keydown', () => {
+    for (let i = 0; i < speeds.length; i++) speeds[i] = Math.min(3, speeds[i] + 0.35);
+  });
+
+  function frame(now) {
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+    if (!last) last = now;
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    const baseColor = props.color || '#39ff88';
+    const headColor = mixHex(baseColor, '#ffffff', 0.72);
+    const speed = Math.max(0.05, Number(props.speed) || 1);
+
+    ctx.fillStyle = fade;
+    ctx.fillRect(0, 0, w, h);
+    ctx.font = `${Math.round(step)}px Consolas, monospace`;
+    ctx.textBaseline = 'top';
+
+    for (let i = 0; i < cols; i++) {
+      const ch = glyphs[Math.floor(Math.random() * glyphs.length)];
+      const x = i * step;
+      const y = drops[i] * step;
+      ctx.fillStyle = Math.random() < 0.08 ? headColor : baseColor;
+      ctx.fillText(ch, x, y);
+      drops[i] += dt * 16 * speeds[i] * speed;
+      speeds[i] += (1 - speeds[i]) * Math.min(1, dt * 0.8);
+      if (y > h && Math.random() > 0.975) {
+        drops[i] = -2 - Math.random() * 8;
+        speeds[i] = 0.6 + Math.random() * 1.1;
+      }
+    }
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

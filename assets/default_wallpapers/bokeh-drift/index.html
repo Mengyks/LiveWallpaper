@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0a0806; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+(() => {
+  const canvas = document.getElementById('c');
+  const ctx = canvas.getContext('2d');
+  let w = 0, h = 0, t = 0, dpr = 1;
+  const PALETTES = {
+    warm: [[255, 180, 84], [255, 110, 150], [255, 220, 160], [255, 140, 60], [240, 200, 120], [210, 120, 255]],
+    cool: [[90, 180, 255], [80, 120, 255], [120, 240, 220], [140, 160, 255], [90, 210, 255], [170, 130, 255]],
+    mono: [[255, 255, 255], [220, 220, 220], [190, 190, 190], [240, 240, 240], [170, 170, 170], [210, 210, 210]],
+  };
+  const props = { palette: 'warm', speed: 1.0, size: 1.0 };
+  let hostPaused = false;
+  function onPropsChanged() {}
+  function applyHostProps(values) {
+    if (!values || typeof values !== 'object') return;
+    for (const key in props) {
+      if (Object.prototype.hasOwnProperty.call(values, key) && values[key] !== null && values[key] !== undefined) {
+        props[key] = values[key];
+      }
+    }
+    onPropsChanged();
+  }
+  try {
+    if (window.chrome && chrome.webview) {
+      chrome.webview.addEventListener('message', (e) => {
+        const m = e.data;
+        if (!m || typeof m !== 'object') return;
+        if (m.type === 'properties') applyHostProps(m.values);
+        else if (m.type === 'state') hostPaused = !!m.paused;
+      });
+      chrome.webview.postMessage({ version: 2, type: 'ready' });
+    }
+  } catch (e) {}
+  const blobs = Array.from({ length: 34 }, (_, i) => ({
+    x: Math.random(), y: Math.random(),
+    r: 0.06 + Math.random() * 0.16,
+    sx: (Math.random() - 0.5) * 0.022,
+    sy: (Math.random() - 0.5) * 0.022,
+    phase: Math.random() * 6.283,
+    color: PALETTES.warm[i % PALETTES.warm.length],
+    alpha: 0.10 + Math.random() * 0.16,
+  }));
+  onPropsChanged = function () {
+    const pal = PALETTES[props.palette] || PALETTES.warm;
+    for (let i = 0; i < blobs.length; i++) blobs[i].color = pal[i % pal.length];
+  };
+  onPropsChanged();
+
+  function resize() {
+    dpr = Math.min(window.devicePixelRatio || 1, 1.5);
+    w = canvas.width = Math.max(1, Math.round(innerWidth * dpr));
+    h = canvas.height = Math.max(1, Math.round(innerHeight * dpr));
+  }
+  addEventListener('resize', resize);
+  resize();
+
+  let last = performance.now();
+  function frame(now) {
+    const dt = Math.min(0.05, (now - last) / 1000);
+    last = now;
+    if (hostPaused) { requestAnimationFrame(frame); return; }
+    t += dt;
+    if (w < 2 || h < 2) { resize(); requestAnimationFrame(frame); return; }
+    const speed = Math.max(0.05, Number(props.speed) || 1);
+    const sizeScale = Math.max(0.1, Number(props.size) || 1);
+
+    const bg = ctx.createLinearGradient(0, 0, w, h);
+    bg.addColorStop(0, '#120c08');
+    bg.addColorStop(0.5, '#0b0706');
+    bg.addColorStop(1, '#06080f');
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, w, h);
+
+    ctx.globalCompositeOperation = 'lighter';
+    for (const b of blobs) {
+      b.phase += dt * 0.5 * speed;
+      b.x += (b.sx + Math.sin(b.phase * 0.7) * 0.004) * dt * speed;
+      b.y += (b.sy + Math.cos(b.phase * 0.9) * 0.004) * dt * speed;
+      if (b.x < -0.15) b.x = 1.15;
+      if (b.x > 1.15) b.x = -0.15;
+      if (b.y < -0.15) b.y = 1.15;
+      if (b.y > 1.15) b.y = -0.15;
+
+      const pulse = 0.82 + 0.18 * Math.sin(t * 0.8 + b.phase);
+      const radius = b.r * Math.min(w, h) * 2.1 * pulse * sizeScale;
+      const px = b.x * w;
+      const py = b.y * h;
+      const g = ctx.createRadialGradient(px, py, 0, px, py, radius);
+      const c = b.color;
+      g.addColorStop(0, `rgba(${c[0]},${c[1]},${c[2]},${(b.alpha * pulse * 1.5).toFixed(3)})`);
+      g.addColorStop(0.55, `rgba(${c[0]},${c[1]},${c[2]},${(b.alpha * 0.55).toFixed(3)})`);
+      g.addColorStop(1, `rgba(${c[0]},${c[1]},${c[2]},0)`);
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.arc(px, py, radius, 0, Math.PI * 2);
+      ctx.fill();
+
+      // 光斑边缘的细环
+      ctx.strokeStyle = `rgba(${c[0]},${c[1]},${c[2]},${(b.alpha * 0.35).toFixed(3)})`;
+      ctx.lineWidth = Math.max(1, radius * 0.018);
+      ctx.beginPath();
+      ctx.arc(px, py, radius * 0.78, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.globalCompositeOperation = 'source-over';
+
+    const vg = ctx.createRadialGradient(w / 2, h / 2, Math.min(w, h) * 0.25, w / 2, h / 2, Math.max(w, h) * 0.78);
+    vg.addColorStop(0, 'rgba(0,0,0,0)');
+    vg.addColorStop(1, 'rgba(0,0,0,0.62)');
+    ctx.fillStyle = vg;
+    ctx.fillRect(0, 0, w, h);
+
+    requestAnimationFrame(frame);
+  }
+  requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>

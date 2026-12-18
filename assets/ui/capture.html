@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <title>MSLiveWallpaper Thumbnail Capture</title>
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #000;
+      overflow: hidden;
+    }
+    video {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+      object-fit: cover;
+      background: #000;
+    }
+  </style>
+</head>
+<body>
+  <!-- 缩略图抓帧页：仅用于 video 类型壁纸包，把入口视频以封面方式铺满 640×360 视口 -->
+  <video id="video" muted playsinline autoplay loop preload="auto"></video>
+  <script>
+    (() => {
+      const params = new URLSearchParams(location.search);
+      const entry = params.get('entry') || '';
+      const video = document.getElementById('video');
+      let sent = false;
+
+      const notifyReady = () => {
+        if (sent) return;
+        sent = true;
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage({ type: 'ready' });
+          }
+        } catch (e) {}
+      };
+
+      video.addEventListener('loadeddata', () => {
+        try {
+          const duration = Number.isFinite(video.duration) ? video.duration : 1;
+          video.currentTime = Math.min(0.3, Math.max(0.05, duration * 0.1));
+        } catch (e) {}
+        notifyReady();
+      });
+      video.addEventListener('error', () => {
+        try {
+          if (window.chrome && window.chrome.webview) {
+            window.chrome.webview.postMessage({ type: 'error' });
+          }
+        } catch (e) {}
+      });
+
+      if (entry) {
+        video.src = 'https://capture-pkg.local/' + entry;
+        video.play().catch(() => {});
+      }
+      // 兜底：即使视频迟迟没有 loadeddata，也不要让宿主一直等
+      setTimeout(notifyReady, 1800);
+    })();
+  </script>
+</body>
+</html>

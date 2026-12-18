@@ -128,12 +128,24 @@ public:
     virtual void OnInput(const InputEvent&) {}
 
     // ---- Step 3 宿主服务事件（默认空实现，不支持的服务可忽略）----
+    // 运行时音量/静音（0..100；由外部控制端下发，例如 MSLiveWallpaper UI 经 IPC）。
+    // 默认空实现：不支持独立音量控制的播放器忽略即可；宿主负责在重建后重新下发。
+    virtual void SetVolume(int volume, bool muted) { (void)volume; (void)muted; }
+
+    // Web 动画帧率上限（fps；0=不限）。默认空实现：视频/GIF/静态图片保持自身帧率。
+    virtual void SetFrameLimit(int fps) { (void)fps; }
+
     // 壁纸属性值（初始化与变更）：键 → JSON 值；WebPlayer 转成协议 v2 properties 事件
     virtual void OnPropertiesChanged(const core::PropertyValues&) {}
     // 系统音频频谱帧（128 段 0..1，约 30Hz）；仅拥有 system-audio 权限的 WebPlayer 投递
     virtual void OnAudioFrame(const core::AudioFrame&) {}
     // 系统状态快照（时间/电源/显示/会话/全屏，约 1Hz 或变化时）；WebPlayer 转成 system 事件
     virtual void OnSystemState(const core::SystemState&) {}
+
+    // 宿主看门狗巡检（App 的 500ms 看门狗调用，默认空实现）。
+    // WebPlayer 用它确保组合托管顶层窗口保持鼠标命中穿透（WS_EX_TRANSPARENT），
+    // 防止 WebView2 自建窗口盖在桌面上吞掉桌面右键/图标点击。
+    virtual void OnWatchdog() {}
 };
 
 }  // namespace lwp::players
