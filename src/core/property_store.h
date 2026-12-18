@@ -4,7 +4,7 @@
 //  数据流：
 //    wallpaper.json 的 properties（属性定义，WallpaperPackage 解析/校验）
 //      → PropertyStore 计算当前值（已保存值，若无/非法则用默认值）
-//      → 持久化到 %APPDATA%\LiveWallpaper\settings.json：
+//      → 持久化到 %APPDATA%\LivaPaperCore\settings.json：
 //          {
 //            "version": 1,
 //            "wallpapers": {

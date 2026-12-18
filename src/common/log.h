@@ -6,7 +6,7 @@
 //    - 桌面挂载在后台运行，出问题时需要一份能事后查看的持续记录。
 //
 //  特点：
-//    - 输出到 %LOCALAPPDATA%\LiveWallpaper\logs\app.log（UTF-8、带毫秒时间戳）
+//    - 输出到 %LOCALAPPDATA%\LivaPaperCore\logs\app.log（UTF-8、带毫秒时间戳）
 //    - 单文件超过 1 MiB 时自动轮转为 app.old.log（只保留一份旧日志）
 //    - 每条日志写完立即 flush，进程崩溃也不丢最后几行；日志量很小，性能无压力
 //    - Write() 内部加互斥锁；当前所有调用都在 UI 线程，锁是给未来多线程留的安全边界
@@ -33,11 +33,11 @@ enum class Level
     Error   // 真正的错误（D3D 初始化失败、WebView2 加载失败、设备丢失）
 };
 
-// 初始化日志：创建 %LOCALAPPDATA%\LiveWallpaper\logs\app.log，超过 1 MiB 时轮转为 app.old.log
+// 初始化日志：创建 %LOCALAPPDATA%\LivaPaperCore\logs\app.log，超过 1 MiB 时轮转为 app.old.log
 void Init();
 
-// 同 Init，但把日志目录的应用名换成 appFolder（如 L"MSLiveWallpaper" →
-// %LOCALAPPDATA%\MSLiveWallpaper\logs\app.log）。给独立 UI 进程用，避免和核心服务日志混在一起。
+// 同 Init，但把日志目录的应用名换成 appFolder（如 L"LivaPaper" →
+// %LOCALAPPDATA%\LivaPaper\logs\app.log）。给独立 UI 进程用，避免和核心服务日志混在一起。
 void InitForApp(std::wstring_view appFolder);
 
 // 同 InitForApp，但日志文件名可指定（如 L"player.log"）。播放器子进程用独立文件，

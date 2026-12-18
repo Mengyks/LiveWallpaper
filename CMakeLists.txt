@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 
-project(LiveWallpaper VERSION 0.1.0 LANGUAGES CXX)
+project(LivaPaper VERSION 0.1.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -18,7 +18,7 @@ if(NOT EXISTS "${WEBVIEW2_INCLUDE_DIR}/WebView2.h" OR NOT EXISTS "${WEBVIEW2_STA
     message(FATAL_ERROR "未找到 WebView2 SDK，请先运行 scripts/fetch_webview2.ps1（build.bat 会自动下载）")
 endif()
 
-add_executable(LiveWallpaper WIN32
+add_executable(LivaPaperCore WIN32
     "${CMAKE_BINARY_DIR}/app_icon.rc"
     src/main.cpp
     src/common/log.cpp
@@ -55,20 +55,20 @@ if(EXISTS "${MPV_DIR}/mpv.exe")
             "${CMAKE_BINARY_DIR}/bin/mpv/d3dcompiler_43.dll"
         COMMENT "复制 mpv 到输出目录"
     )
-    add_dependencies(LiveWallpaper copy_mpv)
+    add_dependencies(LivaPaperCore copy_mpv)
 endif()
 
-target_include_directories(LiveWallpaper PRIVATE
+target_include_directories(LivaPaperCore PRIVATE
     src
     "${WEBVIEW2_INCLUDE_DIR}"
 )
-target_compile_definitions(LiveWallpaper PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_definitions(LivaPaperCore PRIVATE UNICODE _UNICODE NOMINMAX)
 
 if(MSVC)
-    target_compile_options(LiveWallpaper PRIVATE /utf-8 /W4 /permissive-)
+    target_compile_options(LivaPaperCore PRIVATE /utf-8 /W4 /permissive-)
 endif()
 
-target_link_libraries(LiveWallpaper PRIVATE
+target_link_libraries(LivaPaperCore PRIVATE
     user32
     gdi32
     d3d11
@@ -85,7 +85,7 @@ target_link_libraries(LiveWallpaper PRIVATE
     "${WEBVIEW2_STATIC_LIB}"
 )
 
-set_target_properties(LiveWallpaper PROPERTIES
+set_target_properties(LivaPaperCore PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
 
@@ -98,13 +98,13 @@ add_custom_target(copy_assets ALL
         "${CMAKE_BINARY_DIR}/bin/assets"
     COMMENT "复制壁纸资源到输出目录"
 )
-add_dependencies(LiveWallpaper copy_assets)
+add_dependencies(LivaPaperCore copy_assets)
 
 # ----------------------------------------------------------------------------
-# MSLiveWallpaper：独立 UI 原型进程（Win32 窗口 + WebView2 界面 + 托盘/右键菜单）
+# LivaPaper：独立 UI 原型进程（Win32 窗口 + WebView2 界面 + 托盘/右键菜单）
 #   assets/ui 由上面的 copy_assets 一并复制到 build/bin/assets/ui
 # ----------------------------------------------------------------------------
-add_executable(MSLiveWallpaper WIN32
+add_executable(LivaPaper WIN32
     "${CMAKE_BINARY_DIR}/app_icon.rc"
     src/ui_app/main.cpp
     src/ui_app/ui_app.cpp
@@ -116,15 +116,15 @@ add_executable(MSLiveWallpaper WIN32
     src/common/json.cpp
     src/core/wallpaper_package.cpp
 )
-target_include_directories(MSLiveWallpaper PRIVATE
+target_include_directories(LivaPaper PRIVATE
     src
     "${WEBVIEW2_INCLUDE_DIR}"
 )
-target_compile_definitions(MSLiveWallpaper PRIVATE UNICODE _UNICODE NOMINMAX)
+target_compile_definitions(LivaPaper PRIVATE UNICODE _UNICODE NOMINMAX)
 if(MSVC)
-    target_compile_options(MSLiveWallpaper PRIVATE /utf-8 /W4 /permissive-)
+    target_compile_options(LivaPaper PRIVATE /utf-8 /W4 /permissive-)
 endif()
-target_link_libraries(MSLiveWallpaper PRIVATE
+target_link_libraries(LivaPaper PRIVATE
     user32
     gdi32
     ole32
@@ -138,7 +138,7 @@ target_link_libraries(MSLiveWallpaper PRIVATE
     version
     "${WEBVIEW2_STATIC_LIB}"
 )
-set_target_properties(MSLiveWallpaper PROPERTIES
+set_target_properties(LivaPaper PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin"
 )
-add_dependencies(MSLiveWallpaper copy_assets)
+add_dependencies(LivaPaper copy_assets)

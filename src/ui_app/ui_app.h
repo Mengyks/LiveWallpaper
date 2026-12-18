@@ -1,8 +1,8 @@
 // ============================================================================
-//  ui_app/ui_app —— MSLiveWallpaper UI 原型主程序
+//  ui_app/ui_app —— LivaPaper UI 原型主程序
 //
 //  组成：
-//    - 原生 Win32 主窗口（MSLiveWallpaper），内容区由 WebView2 加载 assets/ui
+//    - 原生 Win32 主窗口（LivaPaper），内容区由 WebView2 加载 assets/ui
 //    - 系统托盘图标 + 右键菜单（打开主界面 / 暂停恢复 / 静音 / 音量 / 切换壁纸 /
 //      设置 / 退出）；左键单击或双击托盘图标显示主界面
 //    - 关闭主窗口时隐藏到托盘（不退出），托盘“退出”才真正退出
@@ -42,7 +42,7 @@
 namespace mslwp::ui {
 
 // 主窗口类名与“显示主界面”自定义消息（main.cpp 单实例唤起时也使用）
-inline constexpr wchar_t kUiWindowClass[] = L"MSLiveWallpaperMainWindow";
+inline constexpr wchar_t kUiWindowClass[] = L"LivaPaperMainWindow";
 inline constexpr UINT kUiMsgShowWindow = WM_APP + 2;
 
 class UiApp
@@ -167,7 +167,7 @@ private:
                                         const wchar_t* filterSpec);
     std::vector<std::filesystem::path> BrowseForWallpaperFiles(const wchar_t* title);
 
-    // ---- 核心壁纸服务（LiveWallpaper.exe）----
+    // ---- 核心壁纸服务（LivaPaperCore.exe）----
     void StartCore();
     void SendCoreCommand(const lwp::json::Value& message);
     void SendInitialCoreState();
@@ -227,7 +227,7 @@ private:
     bool devToolsEnabled_ = false;
     bool startHidden_ = false;
 
-    // 核心壁纸服务（LiveWallpaper.exe 子进程）与合并后的状态
+    // 核心壁纸服务（LivaPaperCore.exe 子进程）与合并后的状态
     CoreClient coreClient_;
     bool coreShutdown_ = false;      // 主动退出流程中，不再自动重启核心
     UINT_PTR coreRetryTimer_ = 0;

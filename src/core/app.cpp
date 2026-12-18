@@ -70,7 +70,7 @@
 //    - AudioBus（host/audio_bus）：仅当壁纸包声明 system-audio 权限时启动独立采集线程
 //      （WASAPI loopback → 128 段频谱 ≈30Hz）；16ms 渲染定时器 TakeFrame() 取新帧
 //      交给 Player::OnAudioFrame（WebPlayer 校验权限/暂停/ready 后推 audio 事件）。
-//    - PropertyStore（core/property_store）：属性定义 → 当前值 → %APPDATA%\LiveWallpaper\
+//    - PropertyStore（core/property_store）：属性定义 → 当前值 → %APPDATA%\LivaPaperCore\
 //      settings.json；看门狗 PollExternalChanges() 检测手改文件并触发 properties 事件。
 //
 //  ---------------------------------------------------------------------------
@@ -128,7 +128,7 @@ namespace lwp::core {
 namespace {
 
 constexpr wchar_t kCtrlClassName[] = L"LWPController";          // 控制窗口类名
-constexpr wchar_t kCtrlWindowTitle[] = L"LiveWallpaperController";  // 控制窗口标题（调试查找方便）
+constexpr wchar_t kCtrlWindowTitle[] = L"LivaPaperCoreController";  // 控制窗口标题（调试查找方便）
 
 // 定时器 ID（同一个窗口的多个 WM_TIMER 用 wParam 区分）
 constexpr UINT_PTR kTimerRender = 1;    // 16ms：演示动画渲染
@@ -243,7 +243,7 @@ private:
     bool lastAppliedPaused_ = false;  // 上次下发给播放器的聚合暂停状态（避免重复下发）
     std::string lastAppliedReasons_;  // 上次下发给播放器的暂停原因
 
-    // 受管模式（MSLiveWallpaper UI 启动）与运行时音量控制
+    // 受管模式（LivaPaper UI 启动）与运行时音量控制
     bool managed_ = false;
     HANDLE ipcIn_ = nullptr;
     HANDLE ipcOut_ = nullptr;
@@ -293,7 +293,7 @@ App::~App()
 // 程序主流程（生命周期脚本）
 int App::Run()
 {
-    log::Info("LiveWallpaper 启动");
+    log::Info("LivaPaperCore 启动");
 
     // ---- 第 1 步：图形设备（D3D11 + DXGI + DComp）----
     // 失败直接报错退出：此时还没有创建任何桌面窗口，不会弄坏桌面。
@@ -303,7 +303,7 @@ int App::Run()
         log::Error("图形设备初始化失败：hr=0x{:08X}", static_cast<unsigned>(initHr));
         MessageBoxW(nullptr,
                     L"Direct3D / DirectComposition 初始化失败，壁纸未启动。\n详情请查看日志。",
-                    L"LiveWallpaper", MB_OK | MB_ICONERROR);
+                    L"LivaPaperCore", MB_OK | MB_ICONERROR);
         return 1;
     }
     graphicsReady_ = true;
@@ -313,7 +313,7 @@ int App::Run()
     if (!layer_.Initialize())
     {
         log::Error("桌面挂载层初始化失败");
-        MessageBoxW(nullptr, L"桌面挂载层初始化失败，壁纸未启动。", L"LiveWallpaper",
+        MessageBoxW(nullptr, L"桌面挂载层初始化失败，壁纸未启动。", L"LivaPaperCore",
                     MB_OK | MB_ICONERROR);
         renderer_.Shutdown();
         graphicsReady_ = false;
@@ -337,7 +337,7 @@ int App::Run()
     // TaskbarCreated 是 Shell 注册的广播消息，必须在运行时取 ID（不是固定值）
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
 
-    // ---- 第 4a 步：受管模式 IPC（stdin/stdout JSON 行；MSLiveWallpaper 启动时）----
+    // ---- 第 4a 步：受管模式 IPC（stdin/stdout JSON 行；LivaPaper 启动时）----
     if (managed_)
     {
         StartIpc();
@@ -357,11 +357,11 @@ int App::Run()
     systemBusStarted_ = true;
 
     // ---- 第 5 步：全局热键 ----
-    // 受管模式下由 UI 进程（MSLiveWallpaper）注册热键并经 IPC 控制，核心不重复注册；
+    // 受管模式下由 UI 进程（LivaPaper）注册热键并经 IPC 控制，核心不重复注册；
     // 独立运行时保持原有 Ctrl+Alt+Q/R/P 热键（被占用只记警告不致命）
     if (managed_)
     {
-        log::Info("受管模式：核心热键由 MSLiveWallpaper UI 处理，本进程不注册 Ctrl+Alt+Q/R/P");
+        log::Info("受管模式：核心热键由 LivaPaper UI 处理，本进程不注册 Ctrl+Alt+Q/R/P");
     }
     else
     {

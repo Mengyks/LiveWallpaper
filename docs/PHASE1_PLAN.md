@@ -1,4 +1,4 @@
-# LiveWallpaper Phase 1 后续落地计划（交接报告）
+# LivaPaper Phase 1 后续落地计划（交接报告）
 
 > 更新日期：2026-12-17
 > 基线提交：`8d6d663`（自定义 HTML 壁纸 + JS 事件协议 v1 已跑通）
@@ -7,7 +7,7 @@
 > Step 3 已完成（2026-12-17）：AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停，验证记录见 HANDOFF.md 4.15~4.16
 > Step 4 已完成（2026-12-17）：权限模型（pointer/keyboard/microphone/network/system-audio）与 WebView2 安全策略，验证记录见 HANDOFF.md 4.17~4.18
 > 仓库：https://github.com/Mengyks/LiveWallpaper
-> 目标：把 LiveWallpaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
+> 目标：把 LivaPaper 做成可扩展的壁纸平台接口——能接受 MP4 视频、HTML/CSS/JS 交互页面以及未来的原生场景壁纸，并统一提供鼠标、键盘、麦克风、系统音频、系统信息等能力。
 
 这份文档固定后续实施顺序。每完成一步，都要更新 [HANDOFF.md](../HANDOFF.md) 的验证记录与已知问题，并提交推送到 GitHub。
 
@@ -22,7 +22,7 @@
   - 默认视频壁纸包：`assets/wallpapers/demo-video/`（`index.html` + 本地 `video.mp4`，视频不入库）；
   - 自定义 HTML：命令行 `--wallpaper <html文件或目录>` 或环境变量 `LWP_WALLPAPER` 覆盖默认包；`test_resource/` 等本地测试资源不入库。
 - JS 事件协议 v1：`ready` / `state`（暂停恢复）/ `error`；`Ctrl+Alt+P` 调试暂停热键；v1 解析是简化字符串字段提取。
-- 日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；构建：`cmd /c build.bat`（CMake + Ninja，WebView2 SDK 由脚本下载且不入库）。
+- 日志：`%LOCALAPPDATA%\LivaPaperCore\logs\app.log`；构建：`cmd /c build.bat`（CMake + Ninja，WebView2 SDK 由脚本下载且不入库）。
 - 已知限制：无鼠标/键盘输入转发；无系统音频/麦克风；无属性配置与 UI；视频路径固定为 web 页 `<video>`；未做播放器进程隔离；多屏与部分系统事件因本机硬件受限未实测。
 
 ---
@@ -142,7 +142,7 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
   - 时间、显示器/DPI 变化、电池/电源状态、全屏/前台应用检测、会话锁屏；系统媒体信息（GSMTC：标题/艺术家/缩略图）后续接入。
   - 暂停原因汇总到 `PauseState`（用户、全屏应用、电池、锁屏、远程桌面），任一原因存在即暂停；自动暂停规则在此步落地（先用规则检测 + 手动热键验证）。
 - **PropertyStore + 属性协议**：
-  - 读取壁纸包 `properties` 定义与当前值，持久化到 `%APPDATA%\LiveWallpaper\settings.json`（暂不做 UI，可先手改文件验证）；
+  - 读取壁纸包 `properties` 定义与当前值，持久化到 `%APPDATA%\LivaPaperCore\settings.json`（暂不做 UI，可先手改文件验证）；
   - 宿主→JS 的 `properties` 事件（初始化与变更通知），对应 Lively `livelyPropertyListener` / WE `applyUserProperties` 思路。
 - **JS 协议 v2**：
   - 带 `version`、命名空间与权限检查的消息格式（如 `state`/`properties`/`audio`/`system`/`media`/`pointer`/`key`）；宿主侧换正式 JSON 解析库（替代 v1 的简化字符串提取）。
@@ -152,7 +152,7 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - `core/pause_state.{h,cpp}`：暂停原因位掩码 `user/fullscreen/battery/locked/remote`，任一原因存在即暂停；`App::ApplyPauseState` 把聚合结果（paused + reasons）交给 `Player::SetPaused` 并让 `InputRouter` 停/恢复转发。`Ctrl+Alt+P` 改为切换 `user` 原因。
 - `host/system_bus.{h,cpp}`：主线程 500ms 轮询（无独立线程）：时间/UTC 偏移、电源/电池（`GetSystemPowerStatus`）、显示/DPI（主显示器物理像素 + `GetDpiForSystem`）、远程桌面（`SM_REMOTESESSION`）、全屏前台应用（窗口矩形覆盖整块显示器，排除 Shell/本进程）、会话锁屏（WTS）；`WM_POWERBROADCAST`/`WM_DISPLAYCHANGE`/WTS 即时刷新；约 1Hz 或变化时生成 `SystemState` → `Player::OnSystemState`。测试开关 `LWP_TEST_ON_BATTERY=1` 用于模拟电池供电验证聚合。
 - `host/audio_bus.{h,cpp}`：仅当包声明 `system-audio` 权限时启动独立线程（COM MTA）：默认输出设备 WASAPI loopback → 声道平均降混（float32/PCM16/24/32）→ 线性重采样 48kHz → 2048 点 Hann 窗 FFT → 128 个对数频段（20Hz–16kHz）dB 归一化 + 下降平滑（静音归 0）→ 5ms 轮询/30ms 发布（实测约 28–31 帧/秒）；默认设备切换/失效重建；无设备/静音输出全 0 帧；主线程 16ms `TakeFrame` → `Player::OnAudioFrame`（WebPlayer 仅在权限+未暂停+ready 时发 `audio`）。
-- `core/property_store.{h,cpp}` + `wallpaper_package` 扩展：`wallpaper.json properties` 支持 `slider/color/dropdown/checkbox/text/file` 并校验；值存 `%APPDATA%\LiveWallpaper\settings.json`（`{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`）；首次生成文件、手改每 500ms 检测热加载（解析失败不覆盖、告警一次）、`SetValue` 校验+原子写、保留其他壁纸/未知字段；`Player::OnPropertiesChanged` → WebPlayer `properties` 事件（ready 补发）。
+- `core/property_store.{h,cpp}` + `wallpaper_package` 扩展：`wallpaper.json properties` 支持 `slider/color/dropdown/checkbox/text/file` 并校验；值存 `%APPDATA%\LivaPaperCore\settings.json`（`{"version":1,"wallpapers":{"<id>":{"properties":{...}}}}`）；首次生成文件、手改每 500ms 检测热加载（解析失败不覆盖、告警一次）、`SetValue` 校验+原子写、保留其他壁纸/未知字段；`Player::OnPropertiesChanged` → WebPlayer `properties` 事件（ready 补发）。
 - 协议 v2（`common/json` 扩展序列化/修改/比较；删除 `ExtractJsonStringField`）：宿主发送 `version:2`、接收 1/2；`state{paused,reasons[]}`、`properties{values}`、`audio{bands[128]}`、`system{time,power,display,session,fullscreen}`；非法 JSON/非对象/缺 type/不支持版本/未知类型只告警不崩溃；`demo-video` 页升级到 v2（只处理 `state`）。`media`/`pointer`/`key` 预留，`system` 事件不按权限门控（仅非敏感系统信息），`audio` 要求 `system-audio`。
 - 验证摘要：测试页（`test_resource/step3-viz`，含 `system-audio` 与 6 种属性）收到约 28–31 帧/秒 128 段 `audio`（静音全 0；临时 10% 音量播放低幅测试音时 `max≈0.020–0.027` 波动，测后恢复静音/0 音量）；全屏窗口/`WM_WTSSESSION_CHANGE` 锁屏注入/手动热键/电池模拟（`LWP_TEST_ON_BATTERY=1`）暂停原因正确聚合且音频/输入同步停止恢复；手改 settings.json 实时更新并重启保持；非法消息只告警；重挂后 state/properties/system 重新同步。未实测：真实物理拔电/远程桌面/真实默认设备切换、多屏细粒度规则。详见 HANDOFF.md 4.15~4.16。
 
@@ -212,8 +212,8 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 - [ ] 多显示器与系统事件（锁屏/解锁、睡眠唤醒、分辨率变化、虚拟桌面、关闭桌面图标）在可用硬件上补测并记录。
 
 **落地情况（2026-12-17 更新）**：
-- **UI 独立进程 + IPC**：`MSLiveWallpaper.exe` 与核心 `LiveWallpaper.exe --managed` 已通过 stdin/stdout JSON 行 IPC 整合（4.19~4.20、4.23~4.25），验证项 1、3 已通过。
-- **播放器子进程隔离（4.26）**：`LiveWallpaper.exe --player-host` PlayerHost 子进程 + 核心 `RemotePlayer` 代理（IPC、作业对象、崩溃检测、500ms→5s 退避重启、状态重同步、连续 5 次异常回退演示动画）；web/video/gif/image 均已在子进程内验证，强杀 player-host 后核心检测并在约 0.8s 内重启恢复（视频/Web/图片/输入/音频/属性/暂停/桌面重建/退出清理全部验证）；验证项 2 已通过（多显示器仍单屏环境未实测）。详见 `docs/UI_PROTOTYPE.md` 6.4。
+- **UI 独立进程 + IPC**：`LivaPaper.exe` 与核心 `LivaPaperCore.exe --managed` 已通过 stdin/stdout JSON 行 IPC 整合（4.19~4.20、4.23~4.25），验证项 1、3 已通过。
+- **播放器子进程隔离（4.26）**：`LivaPaperCore.exe --player-host` PlayerHost 子进程 + 核心 `RemotePlayer` 代理（IPC、作业对象、崩溃检测、500ms→5s 退避重启、状态重同步、连续 5 次异常回退演示动画）；web/video/gif/image 均已在子进程内验证，强杀 player-host 后核心检测并在约 0.8s 内重启恢复（视频/Web/图片/输入/音频/属性/暂停/桌面重建/退出清理全部验证）；验证项 2 已通过（多显示器仍单屏环境未实测）。详见 `docs/UI_PROTOTYPE.md` 6.4。
 - **预览加载修复（4.27）**：关闭 WebView2 SmartScreen 导航节流 + 修复 UI WebView2 释放重建后的预览虚拟主机映射；预览 iframe 加载由 ~2020ms 降至 ~18–72ms，隐藏 10 秒重建后仍正常。详见 `docs/UI_PROTOTYPE.md` 6.4。
 - **UI 增强（4.28）**：壁纸收藏（`favorites` 置顶）、卡片删除（确认后物理删除；当前壁纸自动切换/回退后再删）、文件拖放导入（WebView2 `postMessageWithAdditionalObjects` 真实路径）、主题适配品牌图标与多尺寸 `.exe` 图标、卡片网格去预留黑框/悬停底部名称浮层/悬停与选中均微放大。
 - **剩余**：zip 导入/导出、规则/热键/暂停设置界面、多屏与系统事件补测、播放器子进程心跳/双显卡适配器核查。
@@ -222,8 +222,8 @@ Core / Host（当前同进程，Step 5 再考虑拆进程）
 
 ## 3. 跨步骤约定（每次都要遵守）
 
-- 构建：`cmd /c build.bat`（VS Build Tools + CMake/Ninja + WebView2 SDK 1.0.4402.50 自动下载）；产物 `build\bin\LiveWallpaper.exe`。
-- 日志：`%LOCALAPPDATA%\LiveWallpaper\logs\app.log`；新功能的关键节点、失败原因、重试节流都要写日志；日志文件不入库。
+- 构建：`cmd /c build.bat`（VS Build Tools + CMake/Ninja + WebView2 SDK 1.0.4402.50 自动下载）；产物 `build\bin\LivaPaperCore.exe`。
+- 日志：`%LOCALAPPDATA%\LivaPaperCore\logs\app.log`；新功能的关键节点、失败原因、重试节流都要写日志；日志文件不入库。
 - 兜底原则：任何新 Player/服务失败都不能弄坏桌面——回退演示动画或关闭对应功能；桌面挂载失败由看门狗重试；退出必须恢复 `DefView + WorkerW` 结构。
 - 安全原则：任意第三方 HTML 视为不可信；虚拟主机仅映射壁纸包目录；默认拒绝新窗口/外部导航/文件选择/麦克风；权限来自 manifest 并可在未来 UI 中关闭；不记录用户按键或麦克风内容。
 - 公开仓库脱敏：不提交个人账号、私人邮箱、本机用户目录路径；`third_party/`、`build/`、`.vscode/c_cpp_properties.json`、`assets/default_wallpapers/**/*.mp4|webm`、`/wallpapers/`、`/test_resource/` 均不入库；提交作者使用 GitHub noreply 邮箱。

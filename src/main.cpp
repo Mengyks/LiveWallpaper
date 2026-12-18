@@ -1,5 +1,5 @@
 // ============================================================================
-//  LiveWallpaper 入口（Win32 可执行程序入口 wWinMain）
+//  LivaPaperCore 入口（Win32 可执行程序入口 wWinMain）
 //
 //  程序从启动到显示出壁纸的完整路径（先看这里建立全局印象）：
 //    wWinMain
@@ -16,12 +16,12 @@
 //              → 退出清理
 //
 //  模块划分：
-//    common/log               最简文件日志（%LOCALAPPDATA%\LiveWallpaper\logs\app.log）
+//    common/log               最简文件日志（%LOCALAPPDATA%\LivaPaperCore\logs\app.log）
 //    common/json              完整 JSON 解析/序列化（wallpaper.json、mpv IPC、协议 v2、settings.json）
 //    common/text              UTF-16 ↔ UTF-8 转换
 //    core/wallpaper_package   壁纸包加载与校验（wallpaper.json 含 properties 定义 / 旧 --wallpaper 兼容）
 //    core/pause_state         暂停原因聚合（user/fullscreen/battery/locked/remote，任一原因即暂停）
-//    core/property_store      壁纸属性值存储（%APPDATA%\LiveWallpaper\settings.json，外部修改检测）
+//    core/property_store      壁纸属性值存储（%APPDATA%\LivaPaperCore\settings.json，外部修改检测）
 //    host/desktop_layer       桌面挂载层：HWND 树操作、z 序看门狗（窗口挂到图标层下方）
 //    host/render_host         DComp 渲染宿主：D3D11/DXGI/DComp、组合交换链、visual 树
 //    host/input_router        鼠标输入路由（RawInput 全局捕获 → 过滤/换算 → Player::OnInput）
@@ -75,7 +75,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
     }
 
     // 4) 命令行参数：
-    //    --managed      ：由 MSLiveWallpaper UI 启动并接管（核心壁纸服务模式）
+    //    --managed      ：由 LivaPaper UI 启动并接管（核心壁纸服务模式）
     //    --player-host  ：播放器子进程模式（由核心启动，内部运行 WebView2/mpv 播放器）
     bool managed = false;
     bool playerHost = false;
@@ -96,12 +96,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int)
         LocalFree(argv);
     }
 
-    // 5) 日志：核心写 %LOCALAPPDATA%\LiveWallpaper\logs\app.log；
+    // 5) 日志：核心写 %LOCALAPPDATA%\LivaPaperCore\logs\app.log；
     //    播放器子进程写 player.log（并通过日志旁路转发给核心，统一写入 app.log）
     int exitCode = 0;
     if (playerHost)
     {
-        lwp::log::InitForAppFile(L"LiveWallpaper", L"player.log");
+        lwp::log::InitForAppFile(L"LivaPaperCore", L"player.log");
         exitCode = lwp::player_host::RunPlayerHost(instance);
     }
     else

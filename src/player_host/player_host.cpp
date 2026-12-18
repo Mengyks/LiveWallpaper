@@ -1,5 +1,5 @@
 // ============================================================================
-//  player_host 实现 —— 播放器子进程（LiveWallpaper.exe --player-host）
+//  player_host 实现 —— 播放器子进程（LivaPaperCore.exe --player-host）
 //
 //  线程模型：
 //    - 主线程（STA）：隐藏控制窗口 + 消息循环；创建渲染子窗口；驱动播放器
@@ -51,7 +51,7 @@ namespace {
 
 constexpr wchar_t kCtrlClassName[] = L"LWPPlayerHostController";
 constexpr wchar_t kDisplayClassName[] = L"LWPPlayerHostDisplay";
-constexpr wchar_t kCtrlWindowTitle[] = L"LiveWallpaperPlayerHost";
+constexpr wchar_t kCtrlWindowTitle[] = L"LivaPaperCorePlayerHost";
 
 constexpr UINT kMsgIpcLine = WM_APP + 10;          // 队列中有新的 IPC 命令行
 constexpr UINT kMsgIpcClosed = WM_APP + 11;        // 核心 stdin 关闭（核心退出）

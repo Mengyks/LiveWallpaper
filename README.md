@@ -1,4 +1,4 @@
-# LiveWallpaper
+# LivaPaper
 
 Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + DirectComposition + C++20，目标是低占用、不依赖 Steam、完全本地化。
 
@@ -9,10 +9,10 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 - **JS 事件协议 v1 已接入**：Web 壁纸页面 `ready` 上报、宿主 `state`（暂停/恢复）下发、JS 执行后回传 `state`、视频 `error` 上报；`Ctrl+Alt+P` 热键可切换暂停/恢复（对 web 与 video 播放器均生效）。
 - **Step 1 已完成（壁纸包 + Player 抽象 + mpv 视频播放器）**：`wallpaper.json` 壁纸包加载与校验、`Player` 统一接口与 `PlayerRegistry`（`web` → WebView2、`video` → mpv 子进程）；本地视频文件可经 mpv 硬解循环播放并支持暂停/恢复。完整暂停策略与配置界面尚未实现。
 - **Step 2 已完成（InputRouter 鼠标交互转发）**：RawInput（`RIDEV_INPUTSINK`）全局捕获鼠标 → 桌面/图标/暂停过滤 → 显示器局部坐标 → `Player::OnInput` → WebView2 `SendMouseInput`（移动/按下/抬起/滚轮/拖拽/离开）；移动限速 16ms，按下/抬起/滚轮不丢；普通应用窗口与暂停状态不转发；桌面图标默认不转发（`LWP_INPUT_OVER_ICONS=1` 可临时开启）；页面光标变化（`CursorChanged`）尝试跟随。
-- **Step 3 已完成（AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停）**：WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限控制）；时间/电源/显示/全屏/锁屏/远程桌面系统状态；暂停原因聚合（用户热键/全屏应用/电池/锁屏/远程桌面，任一原因即暂停）；壁纸属性定义解析、持久化到 `%APPDATA%\LiveWallpaper\settings.json` 并支持手改热更新；JS 事件协议 v2（`state.reasons`/`properties`/`audio`/`system`，完整 JSON 解析，非法/未知消息只告警不崩溃）。
+- **Step 3 已完成（AudioBus / SystemBus / PropertyStore / 协议 v2 / 自动暂停）**：WASAPI loopback 128 段频谱（约 30Hz，`system-audio` 权限控制）；时间/电源/显示/全屏/锁屏/远程桌面系统状态；暂停原因聚合（用户热键/全屏应用/电池/锁屏/远程桌面，任一原因即暂停）；壁纸属性定义解析、持久化到 `%APPDATA%\LivaPaperCore\settings.json` 并支持手改热更新；JS 事件协议 v2（`state.reasons`/`properties`/`audio`/`system`，完整 JSON 解析，非法/未知消息只告警不崩溃）。
 - **Step 4 已完成（权限模型与安全策略：指针/键盘/麦克风/网络）**：manifest `permissions` 全部生效、默认拒绝（启动日志记录授权来源，不记录按键内容/音频内容）；`pointer` 门控鼠标转发；`keyboard` 仅在桌面激活时被动捕获并过滤系统键/IME，经协议 v2 `key` + 自动注入的 DOM 适配脚本合成 `KeyboardEvent`；`microphone` 经 WebView2 `PermissionRequested` 仅虚拟主机来源+权限允许，其余拒绝；`network` 控制外部网络资源（未授权 403）；所有页面禁用上下文菜单/DevTools/脚本对话框/状态栏/缩放，外链导航/弹窗/下载一律拒绝。
-- **MSLiveWallpaper 桌面应用（UI + 核心整合，2026-12-17）**：`MSLiveWallpaper.exe` 作为唯一入口，启动后自动拉起核心 `LiveWallpaper.exe --managed` 并通过 stdin/stdout JSON 行 IPC 控制真实桌面壁纸——「应用 / 暂停 / 音量 / 静音 / 属性设置」实时生效到桌面；核心崩溃自动重启；关闭界面隐藏到托盘（壁纸继续播放），托盘退出同时停止核心与 mpv。新增开机自启动（HKCU Run + `--autostart` 隐藏启动）；右侧「预览壁纸」与放大的底部「当前壁纸」改为实时动图 iframe（悬停显示播放/暂停按钮，预览暂停与真实壁纸暂停完全隔离，属性修改实时同步到预览动图与桌面壁纸）；11 个示例壁纸包升级为协议 v2 属性/暂停响应（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)）。
-- **播放器子进程隔离（2026-12-17）**：核心 `LiveWallpaper.exe --managed` 只负责桌面挂载/演示动画兜底/输入/音频/系统/暂停/属性/UI IPC；真正的播放器（WebView2 / mpv / IDesktopWallpaper）运行在独立 `LiveWallpaper.exe --player-host` 子进程中，由核心 `RemotePlayer` 代理通过 stdin/stdout JSON 行 IPC 驱动。子进程在宿主窗口内创建自己的渲染子窗口（web 类型使用子进程本地 D3D11/DComp + WebView2 composition hosting；mpv 嵌入该子窗口）。子进程崩溃/退出会自动检测、清理残留进程树（mpv/WebView2）、按退避自动重启并重发完整状态，连续异常则回退演示动画（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md) 6.4）。
+- **LivaPaper 桌面应用（UI + 核心整合，2026-12-17）**：`LivaPaper.exe` 作为唯一入口，启动后自动拉起核心 `LivaPaperCore.exe --managed` 并通过 stdin/stdout JSON 行 IPC 控制真实桌面壁纸——「应用 / 暂停 / 音量 / 静音 / 属性设置」实时生效到桌面；核心崩溃自动重启；关闭界面隐藏到托盘（壁纸继续播放），托盘退出同时停止核心与 mpv。新增开机自启动（HKCU Run + `--autostart` 隐藏启动）；右侧「预览壁纸」与放大的底部「当前壁纸」改为实时动图 iframe（悬停显示播放/暂停按钮，预览暂停与真实壁纸暂停完全隔离，属性修改实时同步到预览动图与桌面壁纸）；11 个示例壁纸包升级为协议 v2 属性/暂停响应（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)）。
+- **播放器子进程隔离（2026-12-17）**：核心 `LivaPaperCore.exe --managed` 只负责桌面挂载/演示动画兜底/输入/音频/系统/暂停/属性/UI IPC；真正的播放器（WebView2 / mpv / IDesktopWallpaper）运行在独立 `LivaPaperCore.exe --player-host` 子进程中，由核心 `RemotePlayer` 代理通过 stdin/stdout JSON 行 IPC 驱动。子进程在宿主窗口内创建自己的渲染子窗口（web 类型使用子进程本地 D3D11/DComp + WebView2 composition hosting；mpv 嵌入该子窗口）。子进程崩溃/退出会自动检测、清理残留进程树（mpv/WebView2）、按退避自动重启并重发完整状态，连续异常则回退演示动画（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md) 6.4）。
 - **预览加载修复（2026-12-17）**：解决实时预览 iframe 每次切换固定约 2 秒加载、以及 UI 隐藏 10 秒释放 WebView2 后预览加载失败的问题——WebView2 关闭 SmartScreen 导航节流（`--disable-features=msSmartScreenProtection`，本地虚拟主机内容无需在线信誉检查），预览虚拟主机映射改为记录「主机→包目录」并在 UI WebView2 重建/目录变化时重新注册；修复后预览 iframe 加载 ~18–72ms（详见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md) 6.4）。
 
 ## 构建
@@ -30,23 +30,23 @@ Windows 动态壁纸软件，技术路线为 Win32 原生 + Direct3D 11 + Direct
 cmd /c build.bat
 ```
 
-产物位于 `build/bin/LiveWallpaper.exe`（核心壁纸服务）与 `build/bin/MSLiveWallpaper.exe`（桌面应用入口：UI + 自动管理核心），首次使用直接运行 `build/bin/MSLiveWallpaper.exe` 即可；`third_party/mpv` 存在时会复制 `mpv.exe` 与 `d3dcompiler_43.dll` 到 `build/bin/mpv/`；`assets/`（含 `assets/ui` 界面资源与示例壁纸包）会复制到 `build/bin/assets/`（内容未变的文件不重写，保留修改时间以复用缩略图缓存）。如 VS Build Tools 不在默认位置，可设置环境变量 `LWP_VS_DIR` 指向安装根目录（或依赖 `vswhere` 自动探测）。
+产物位于 `build/bin/LivaPaperCore.exe`（核心壁纸服务）与 `build/bin/LivaPaper.exe`（桌面应用入口：UI + 自动管理核心），首次使用直接运行 `build/bin/LivaPaper.exe` 即可；`third_party/mpv` 存在时会复制 `mpv.exe` 与 `d3dcompiler_43.dll` 到 `build/bin/mpv/`；`assets/`（含 `assets/ui` 界面资源与示例壁纸包）会复制到 `build/bin/assets/`（内容未变的文件不重写，保留修改时间以复用缩略图缓存）。如 VS Build Tools 不在默认位置，可设置环境变量 `LWP_VS_DIR` 指向安装根目录（或依赖 `vswhere` 自动探测）。
 
 ## 运行
 
 1. 默认壁纸包是 `assets\default_wallpapers\demo-video`（`wallpaper.json` + `index.html`，`type: web`）：把一个本地视频放到 `assets/default_wallpapers/demo-video/video.mp4`（建议 H.264 MP4、1080p/4K、可循环；视频文件不入库；构建时会随 `assets/` 复制到 `build/bin/assets/`）。
-2. 运行 `build/bin/LiveWallpaper.exe`，**不要以管理员身份运行**。
+2. 运行 `build/bin/LivaPaperCore.exe`，**不要以管理员身份运行**。
 3. 缺少 `video.mp4`、`wallpaper.json` 校验失败、mpv 不可用或 WebView2 不可用时，程序回退到清屏色演示动画并在日志写明原因。
 
-### MSLiveWallpaper 桌面应用
+### LivaPaper 桌面应用
 
 ```bat
-build\bin\MSLiveWallpaper.exe                 :: 正常启动：主界面 + 自动启动核心桌面壁纸
-build\bin\MSLiveWallpaper.exe --autostart     :: 开机自启动模式：隐藏到托盘，直接恢复桌面壁纸
-build\bin\MSLiveWallpaper.exe --library test_resource   :: 可选：附加壁纸库目录（可重复）
+build\bin\LivaPaper.exe                 :: 正常启动：主界面 + 自动启动核心桌面壁纸
+build\bin\LivaPaper.exe --autostart     :: 开机自启动模式：隐藏到托盘，直接恢复桌面壁纸
+build\bin\LivaPaper.exe --library test_resource   :: 可选：附加壁纸库目录（可重复）
 ```
 
-- **合并启动**：`MSLiveWallpaper.exe` 自动启动同目录的 `LiveWallpaper.exe --managed`（隐藏窗口），通过标准输入/输出 JSON 行 IPC 下发 `applyWallpaper / setProperty / setPaused / setVolume / setMuted / shutdown` 并接收 `status / error`；核心退出时 UI 自动重启并恢复当前壁纸与状态。
+- **合并启动**：`LivaPaper.exe` 自动启动同目录的 `LivaPaperCore.exe --managed`（隐藏窗口），通过标准输入/输出 JSON 行 IPC 下发 `applyWallpaper / setProperty / setPaused / setVolume / setMuted / shutdown` 并接收 `status / error`；核心退出时 UI 自动重启并恢复当前壁纸与状态。
 - **真实控制**：界面/托盘里的应用壁纸、暂停/继续、音量、静音、属性修改都会作用到桌面壁纸（Web 页面经协议 v2 `properties/state/volume`，mpv 经 IPC `volume/mute/pause`）；核心原有全屏/电池/锁屏/远程桌面自动暂停继续生效。
 - **托盘与退出**：关闭主窗口只隐藏到托盘（桌面壁纸继续播放）；托盘右键菜单：打开/隐藏主界面、暂停/继续、静音、音量（六档）、切换壁纸、设置、退出；退出时先停止核心与 mpv 再退出；全局热键 `Ctrl+Alt+P` 暂停/继续、`Ctrl+Alt+M` 静音（受管模式核心不再注册热键）。
 - **主界面**：蓝灰暗色 + 冰蓝强调色极简布局（深色/亮色主题）：顶部细工具栏只保留品牌小图标 + 名称，右上角统一为「导入」「设置」两个幽灵图标+文字按钮（版本号移至底栏右下极小低对比文字）；左侧轻量文字过滤列表（全部/图片/视频/Web/交互型/音频响应，选中项左侧 2px 强调竖线，无复选框与统计）；中间无边框搜索胶囊 + 轻量排序文字「排序：添加时间 ↓」+ 3 列圆角缩略图网格（14px 间距，无外层大框，悬停才出现淡边框/名称浮层，悬停与选中微微放大）+ 右下轻量分页（第 X / Y 页 · 共 N 项 + 页码按钮，当前页强调胶囊）；右侧预览栏以淡竖线分隔（空态为圆角虚线块 + 图标 +「选择壁纸以预览」，选中后显示实时预览、属性设置、唯一主按钮「应用」与幽灵「取消」）；底部 104px 当前壁纸实时预览栏（144px 16:9 动态预览 + 标题/播放状态/音量 + 圆形图标暂停/静音 + 细音量滑杆 + 右对齐低对比快捷键与版本号）。
@@ -54,7 +54,7 @@ build\bin\MSLiveWallpaper.exe --library test_resource   :: 可选：附加壁纸
   - 收藏：卡片左上角悬停/聚焦显示蓝紫粉渐变四角星，点击收藏后星标常显并置顶显示（`settings.json` 的 `favorites` 持久化，重启/重扫保持），再次点击取消收藏。
   - 删除：卡片右上角悬停/聚焦显示红色叉，点击弹出确认对话框；确认后物理删除壁纸包目录（并清理设置里的标题/属性/收藏条目）。删除当前应用壁纸时优先自动切换到其他壁纸（无可用壁纸则回退演示动画），等核心停止旧播放器后再删除文件。
   - 拖放导入：将图片 / 动图 / 视频 / HTML 文件拖到中间壁纸区（显示“松开以导入壁纸”遮罩）即可导入，复用「导入」按钮的完整导入流程（WebView2 `postMessageWithAdditionalObjects` 获取真实文件路径；单文件导入后自动应用）。
-- **应用图标**：`assets/ui/app.ico` 由 `assets/ico` 的源图生成（多尺寸 ICO，白底黑标）并嵌入 `MSLiveWallpaper.exe`/`LiveWallpaper.exe` 资源、同时用于窗口/托盘；UI 顶栏品牌图标按深色/亮色主题切换反色图标（`logo-dark.png` / `logo-light.png`）。
+- **应用图标**：`assets/ui/app.ico` 由 `assets/ico` 的源图生成（多尺寸 ICO，白底黑标）并嵌入 `LivaPaper.exe`/`LivaPaperCore.exe` 资源、同时用于窗口/托盘；UI 顶栏品牌图标按深色/亮色主题切换反色图标（`logo-dark.png` / `logo-light.png`）。
 - **导入增强（单文件 + 壁纸包文件夹）**：
   - 顶部「导入」选择单个或多个壁纸文件（图片 `.jpg/.jpeg/.png/.bmp/.tif/.tiff`、动图 `.gif`、视频 `.mp4/.webm/.mkv/.mov/.m4v/.avi`、网页 `.html/.htm`），自动在用户壁纸库生成自包含壁纸包目录（`wallpaper.json` + 文件副本）；单文件导入成功后直接应用为当前壁纸；
   - **静态图片**走新增的 `image` 类型 `PicturePlayer`（Windows `IDesktopWallpaper` 设为系统壁纸，零常驻开销，Fill 等比铺满裁切）；**GIF** 走 `gif` 类型复用 mpv 循环播放；**视频** 走现有 mpv；**HTML** 按 Lively 做法：确认后把它所在的整个文件夹整体复制进壁纸库（保留相对路径 CSS/JS/图片，默认无权限）；
@@ -63,10 +63,10 @@ build\bin\MSLiveWallpaper.exe --library test_resource   :: 可选：附加壁纸
 - **内存优化**：主界面隐藏到托盘/最小化时立即挂起 UI WebView2（`TrySuspend` + 内存目标 Low），隐藏超过 10 秒自动释放整套 UI WebView2 环境（含缩略图服务环境引用，使浏览器/渲染/GPU 进程退出）；再次打开时惰性重建并恢复状态（约 2–3 秒）。`--autostart` 隐藏启动时完全不创建 UI WebView2，首次打开主界面才创建。核心 `WebPlayer` 暂停时把内存目标降为 Low；锁屏暂停（`locked`）时隐藏页面并 `TrySuspend` 挂起，解锁恢复并重发状态；全屏/用户/电池暂停不隐藏页面，避免露出下层桌面。
 - **壁纸重命名**：选中壁纸后在右侧「属性」区域顶部修改「壁纸名称」并点击「重命名」（或卡片右键「重命名壁纸」）；标题作为 UI 覆盖保存到 `settings.json` 的 `titles`（不修改壁纸包 `wallpaper.json`），对内置与用户壁纸都有效，重启/重扫保持。
 - **帧率上限**：设置弹窗「壁纸帧率上限」可选 15 / 24 / 30 / 60 / 不限（默认 30，0=不限）；写入 `settings.json` 的 `fpsLimit`，经核心 IPC `setFpsLimit` 与协议 v2 `state.fpsLimit` 动态下发到 Web 壁纸动画与预览 iframe（注入脚本重写 rAF 节流门限；165Hz 屏上 30 实际约 27.5fps、60 约 55fps 为 vsync 取整；视频/GIF 保持自身帧率）。
-- **壁纸包存储位置**：默认内置示例库在 `<exe>\assets\default_wallpapers`，用户导入库在开发布局下为项目根 `wallpapers/`（已加入 `.gitignore`，不入库；非开发布局回退 `%APPDATA%\MSLiveWallpaper\wallpapers`）；设置弹窗「壁纸库」可「更改存储位置…」（可选迁移现有壁纸，写入 `settings.json` 的 `wallpaperDir`）。
-- **开机自启动**：设置弹窗开关写入/删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\MSLiveWallpaper`（`"<exe>" --autostart`），并处理 StartupApproved 禁用标记；`--autostart` 启动时不显示主窗口，直接托盘常驻并恢复桌面壁纸。
+- **壁纸包存储位置**：默认内置示例库在 `<exe>\assets\default_wallpapers`，用户导入库在开发布局下为项目根 `wallpapers/`（已加入 `.gitignore`，不入库；非开发布局回退 `%APPDATA%\LivaPaper\wallpapers`）；设置弹窗「壁纸库」可「更改存储位置…」（可选迁移现有壁纸，写入 `settings.json` 的 `wallpaperDir`）。
+- **开机自启动**：设置弹窗开关写入/删除 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\LivaPaper`（`"<exe>" --autostart`），并处理 StartupApproved 禁用标记；`--autostart` 启动时不显示主窗口，直接托盘常驻并恢复桌面壁纸。
 - **缩略图**：包内 `thumbnail` 优先（SVG 直接使用；光栅图 WIC 缩放为 480px 宽 JPEG 缓存；单文件导入的图片/GIF 直接把 `thumbnail` 指向自身）；缺失时隐藏 WebView2 抓取首帧生成缓存。
-- **数据路径**：`assets/default_wallpapers`（内置示例）+ 项目根 `wallpapers/`（导入默认，可设置更改；非开发布局 `%APPDATA%\MSLiveWallpaper\wallpapers`）；设置 `%APPDATA%\MSLiveWallpaper\settings.json`；缩略图缓存 `%LOCALAPPDATA%\MSLiveWallpaper\thumbnails`；UI 日志 `%LOCALAPPDATA%\MSLiveWallpaper\logs\app.log`；核心日志 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`。
+- **数据路径**：`assets/default_wallpapers`（内置示例）+ 项目根 `wallpapers/`（导入默认，可设置更改；非开发布局 `%APPDATA%\LivaPaper\wallpapers`）；设置 `%APPDATA%\LivaPaper\settings.json`；缩略图缓存 `%LOCALAPPDATA%\LivaPaper\thumbnails`；UI 日志 `%LOCALAPPDATA%\LivaPaper\logs\app.log`；核心日志 `%LOCALAPPDATA%\LivaPaperCore\logs\app.log`。
 - 详细架构、IPC 协议、验证记录与限制见 [docs/UI_PROTOTYPE.md](docs/UI_PROTOTYPE.md)。
 
 ### 壁纸包与自定义壁纸
@@ -74,10 +74,10 @@ build\bin\MSLiveWallpaper.exe --library test_resource   :: 可选：附加壁纸
 用命令行 `--wallpaper <path>` 或环境变量 `LWP_WALLPAPER`（命令行优先）指定其他壁纸：
 
 ```bat
-build\bin\LiveWallpaper.exe --wallpaper D:\path\to\wallpaper_package_dir
-build\bin\LiveWallpaper.exe --wallpaper D:\path\to\wallpaper.json
-build\bin\LiveWallpaper.exe --wallpaper D:\path\to\page.html
-build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
+build\bin\LivaPaperCore.exe --wallpaper D:\path\to\wallpaper_package_dir
+build\bin\LivaPaperCore.exe --wallpaper D:\path\to\wallpaper.json
+build\bin\LivaPaperCore.exe --wallpaper D:\path\to\page.html
+build\bin\LivaPaperCore.exe --wallpaper D:\path\to\video.mp4
 ```
 
 | path 形式 | 行为 |
@@ -101,7 +101,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 | `thumbnail` | 可选预览图（包内相对路径，壁纸库用） |
 | `requiredFiles` | 可选，入口之外的必需文件数组（缺失则校验失败、回退演示动画） |
 | `permissions` | 可选权限数组：`pointer` / `keyboard` / `microphone` / `network` / `system-audio`，默认全部拒绝；Step 4 起全部生效（见“权限模型与安全策略”） |
-| `properties` | 可选对象，用户可调属性定义：`slider`（`min`/`max`/`step`/`default`）、`color`（`#RRGGBB`）、`dropdown`（`options`/`default`）、`checkbox`、`text`、`file`（可选 `label`）；当前值持久化到 `%APPDATA%\LiveWallpaper\settings.json` |
+| `properties` | 可选对象，用户可调属性定义：`slider`（`min`/`max`/`step`/`default`）、`color`（`#RRGGBB`）、`dropdown`（`options`/`default`）、`checkbox`、`text`、`file`（可选 `label`）；当前值持久化到 `%APPDATA%\LivaPaperCore\settings.json` |
 | `arguments` | 可选播放参数，`type: video/gif` 生效：`loop`（默认 `true`）、`muted`（默认 `true`）、`hwdec`（默认 `"auto-safe"`）、`mpvArgs`（追加给 mpv 的参数数组） |
 
 `type: web` 示例（即默认 demo-video 包）：
@@ -188,7 +188,7 @@ build\bin\LiveWallpaper.exe --wallpaper D:\path\to\video.mp4
 
 - **自动暂停（PauseState 聚合）**：暂停原因有 `user`（`Ctrl+Alt+P`）、`fullscreen`（前台窗口覆盖整块显示器，如全屏视频/无边框游戏）、`battery`（电池供电，未接电源）、`locked`（会话锁定）、`remote`（远程桌面）；**任一原因存在即暂停**，全部解除后自动恢复。暂停时 Web/视频播放器同步暂停，Web 页面收到 `state`（含 `reasons`）且停止接收 `audio`，`InputRouter` 停止转发鼠标。每 500ms 巡检一次条件；`WM_WTSSESSION_CHANGE` 驱动锁屏/解锁，`WM_POWERBROADCAST`/`WM_DISPLAYCHANGE` 即时刷新。
 - **系统音频频谱（AudioBus）**：壁纸包声明 `"system-audio"` 权限时启动独立采集线程：默认输出设备 WASAPI loopback → 声道平均降混 → 重采样 48kHz → Hann 窗 2048 点 FFT → 128 个对数频段（20Hz–16kHz）归一化 [0,1]，约 30Hz 更新；默认设备切换/失效自动重建采集；无设备/静音时输出全 0 帧。页面上报 `ready` 且未暂停时才会收到 `audio` 事件。系统静音/音量为 0 时频谱接近 0；独占模式音频不经过 loopback。
-- **壁纸属性（PropertyStore）**：`wallpaper.json` 的 `properties` 定义解析后，当前值保存在 `%APPDATA%\LiveWallpaper\settings.json`（首次运行自动生成，可用文本编辑器手改）：
+- **壁纸属性（PropertyStore）**：`wallpaper.json` 的 `properties` 定义解析后，当前值保存在 `%APPDATA%\LivaPaperCore\settings.json`（首次运行自动生成，可用文本编辑器手改）：
 
   ```json
   {
@@ -231,7 +231,7 @@ JS → 宿主：
 
 `key` 已在 Step 4 实现；未知命名空间 `media`/`pointer` 预留给后续步骤。宿主在收到 `ready` 后自动同步状态，因此重挂/Explorer 重启后暂停原因、属性值和系统快照不丢失。
 
-日志位于 `%LOCALAPPDATA%\LiveWallpaper\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）；壁纸包加载结果、mpv 启动命令、IPC 事件、播放器/宿主服务状态切换、暂停原因聚合都会记录（音频频谱不逐帧写日志）。
+日志位于 `%LOCALAPPDATA%\LivaPaperCore\logs\app.log`（超过 1 MiB 轮转为 `app.old.log`）；壁纸包加载结果、mpv 启动命令、IPC 事件、播放器/宿主服务状态切换、暂停原因聚合都会记录（音频频谱不逐帧写日志）。
 
 ## 代码结构
 
@@ -246,7 +246,7 @@ src\
     video\    video_player（mpv 子进程 + JSON IPC，video/gif 共用）
     image\    picture_player（静态图片：IDesktopWallpaper 系统壁纸）
   ui\         设置界面占位（后续阶段）
-  ui_app\     MSLiveWallpaper 桌面应用（main / ui_app 窗口托盘 WebView2 宿主与核心集成 / core_client 核心子进程 IPC / autostart 开机自启动 / store 库与设置 / thumbnail 缩略图）
+  ui_app\     LivaPaper 桌面应用（main / ui_app 窗口托盘 WebView2 宿主与核心集成 / core_client 核心子进程 IPC / autostart 开机自启动 / store 库与设置 / thumbnail 缩略图）
 assets\       壁纸资源（default_wallpapers 内置示例壁纸包；ui 界面 HTML/CSS/JS 与图标；本地视频不入库）
 wallpapers\   用户导入的壁纸包（默认存储位置；.gitignore 忽略，不入库）
 scripts\      开发辅助脚本（下载 WebView2 SDK / mpv）

@@ -21,4 +21,4 @@
 }
 ```
 
-然后运行 `build\bin\LiveWallpaper.exe --wallpaper <该目录>`（或直接 `--wallpaper <视频文件>`）。
+然后运行 `build\bin\LivaPaperCore.exe --wallpaper <该目录>`（或直接 `--wallpaper <视频文件>`）。

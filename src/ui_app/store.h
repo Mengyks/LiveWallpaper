@@ -1,10 +1,10 @@
 // ============================================================================
-//  ui_app/store —— MSLiveWallpaper UI 原型的壁纸库与持久化状态
+//  ui_app/store —— LivaPaper UI 原型的壁纸库与持久化状态
 //
 //  负责：
 //    - 解析应用目录（内置壁纸库、用户导入壁纸库、缩略图缓存、设置文件）
 //    - 扫描壁纸包（复用 core::WallpaperPackage 的清单校验）
-//    - 保存/读取 %APPDATA%\MSLiveWallpaper\settings.json：
+//    - 保存/读取 %APPDATA%\LivaPaper\settings.json：
 //        主题、当前应用壁纸、暂停、音量、静音、每个壁纸的属性值、壁纸库位置
 //    - 校验/规范化属性值（slider/color/dropdown/checkbox/text/file）
 //    - 导入本地壁纸包目录或单个文件（图片/GIF/视频/HTML），复制到用户壁纸库并重新扫描
@@ -34,13 +34,13 @@ struct AppPaths
     std::filesystem::path exeDir;               // <exe 所在目录>
     std::filesystem::path uiDir;                // <exe>\assets\ui（HTML/CSS/JS 界面）
     std::filesystem::path builtinWallpapers;    // <exe>\assets\default_wallpapers（内置示例包）
-    std::filesystem::path appDataDir;           // %APPDATA%\MSLiveWallpaper
+    std::filesystem::path appDataDir;           // %APPDATA%\LivaPaper
     std::filesystem::path userWallpapers;       // 用户导入壁纸库（默认项目根 wallpapers/；设置可改）
-                                                 // 非开发布局时回退 %APPDATA%\MSLiveWallpaper\wallpapers
-    std::filesystem::path settingsFile;         // %APPDATA%\MSLiveWallpaper\settings.json
-    std::filesystem::path localAppDataDir;      // %LOCALAPPDATA%\MSLiveWallpaper
-    std::filesystem::path thumbCacheDir;        // %LOCALAPPDATA%\MSLiveWallpaper\thumbnails
-    std::filesystem::path webviewDataDir;       // %LOCALAPPDATA%\MSLiveWallpaper\WebView2
+                                                 // 非开发布局时回退 %APPDATA%\LivaPaper\wallpapers
+    std::filesystem::path settingsFile;         // %APPDATA%\LivaPaper\settings.json
+    std::filesystem::path localAppDataDir;      // %LOCALAPPDATA%\LivaPaper
+    std::filesystem::path thumbCacheDir;        // %LOCALAPPDATA%\LivaPaper\thumbnails
+    std::filesystem::path webviewDataDir;       // %LOCALAPPDATA%\LivaPaper\WebView2
 
     static AppPaths Resolve();
 };

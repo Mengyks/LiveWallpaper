@@ -128,7 +128,7 @@ public:
     virtual void OnInput(const InputEvent&) {}
 
     // ---- Step 3 宿主服务事件（默认空实现，不支持的服务可忽略）----
-    // 运行时音量/静音（0..100；由外部控制端下发，例如 MSLiveWallpaper UI 经 IPC）。
+    // 运行时音量/静音（0..100；由外部控制端下发，例如 LivaPaper UI 经 IPC）。
     // 默认空实现：不支持独立音量控制的播放器忽略即可；宿主负责在重建后重新下发。
     virtual void SetVolume(int volume, bool muted) { (void)volume; (void)muted; }
 

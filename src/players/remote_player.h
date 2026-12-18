@@ -2,11 +2,11 @@
 //  players/remote_player —— 播放器进程隔离代理（核心侧 Player 实现）
 //
 //  架构（Step 5 播放器子进程隔离）：
-//    核心 LiveWallpaper.exe 只负责桌面挂载层（DesktopLayer）、渲染演示动画
+//    核心 LivaPaperCore.exe 只负责桌面挂载层（DesktopLayer）、渲染演示动画
 //    （RenderHost）、输入/音频/系统总线、暂停聚合、属性存储与桌面挂载看门狗；
 //    真正的播放器（WebView2 / mpv / IDesktopWallpaper）运行在独立的
 //    PlayerHost 子进程中：
-//        LiveWallpaper.exe --player-host
+//        LivaPaperCore.exe --player-host
 //    本类是核心侧的 Player 代理：实现与同进程播放器相同的 Player 接口，
 //    通过 stdin/stdout JSON 行 IPC 驱动子进程，并把子进程上报的
 //    内容生效状态（active）、窗口 HWND、日志、启动失败等事件同步回核心。

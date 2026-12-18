@@ -141,7 +141,7 @@ bool ThumbnailService::EnsureCaptureWindow()
     {
         return true;
     }
-    constexpr wchar_t kClass[] = L"MSLiveWallpaperThumbCaptureWindow";
+    constexpr wchar_t kClass[] = L"LivaPaperThumbCaptureWindow";
     const HINSTANCE instance = GetModuleHandleW(nullptr);
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

@@ -51,7 +51,7 @@ PropertyStore::~PropertyStore() = default;
 
 std::filesystem::path PropertyStore::ResolveSettingsPath()
 {
-    // %APPDATA%\LiveWallpaper\settings.json（每用户漫游配置目录）
+    // %APPDATA%\LivaPaperCore\settings.json（每用户漫游配置目录）
     wchar_t buffer[32768];
     DWORD length = GetEnvironmentVariableW(L"APPDATA", buffer, 32768);
     std::filesystem::path dir;
@@ -73,7 +73,25 @@ std::filesystem::path PropertyStore::ResolveSettingsPath()
             dir = std::filesystem::temp_directory_path(ec);
         }
     }
-    return dir / L"LiveWallpaper" / L"settings.json";
+    const std::filesystem::path settingsDir = dir / L"LivaPaperCore";
+    const std::filesystem::path settingsPath = settingsDir / L"settings.json";
+    // 旧版本（LiveWallpaper）属性设置迁移：仅新文件不存在且旧文件存在时复制一次
+    const std::filesystem::path legacyPath = dir / L"LiveWallpaper" / L"settings.json";
+    std::error_code ec;
+    if (!std::filesystem::exists(settingsPath, ec) &&
+        std::filesystem::exists(legacyPath, ec))
+    {
+        std::filesystem::create_directories(settingsDir, ec);
+        std::filesystem::copy_file(legacyPath, settingsPath,
+                                   std::filesystem::copy_options::skip_existing, ec);
+        if (!ec)
+        {
+            log::Info("已从旧版本迁移属性设置：{} -> {}",
+                      text::WideToUtf8(legacyPath.wstring()),
+                      text::WideToUtf8(settingsPath.wstring()));
+        }
+    }
+    return settingsPath;
 }
 
 bool PropertyStore::Initialize(const std::wstring& packageId,

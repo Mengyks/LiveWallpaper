@@ -1,5 +1,5 @@
 /* ============================================================================
-   MSLiveWallpaper UI 原型逻辑（运行在 WebView2 中）
+   LivaPaper UI 原型逻辑（运行在 WebView2 中）
    与宿主的 JSON 消息协议见 src/ui_app/ui_app.h 顶部说明。
    ============================================================================ */
 (() => {
@@ -48,7 +48,7 @@
   };
 
   const state = {
-    app: { name: 'MSLiveWallpaper', version: '0.1.0' },
+    app: { name: 'LivaPaper', version: '0.1.0' },
     theme: 'dark',
     current: { appliedId: null, paused: false, volume: 80, muted: false },
     wallpapers: [],
@@ -1030,7 +1030,7 @@
     const app = state.app || {};
     els.libraryDesc.textContent =
       `壁纸包存储位置（导入）：${app.userWallpapers || '—'}\n内置示例库：${app.builtinWallpapers || '—'}`;
-    els.aboutText.textContent = `${app.name || 'MSLiveWallpaper'} ${app.version || ''} · 实时预览 + 桌面壁纸引擎`;
+    els.aboutText.textContent = `${app.name || 'LivaPaper'} ${app.version || ''} · 实时预览 + 桌面壁纸引擎`;
     els.chkAutostart.checked = !!app.autostart;
     els.autostartState.textContent = app.autostart ? '已开启' : '已关闭';
     const fpsLimit = currentFpsLimit();
@@ -1335,7 +1335,7 @@
       });
       hostSend({ type: 'ready' });
     } else {
-      showToast('未检测到 MSLiveWallpaper 宿主环境，请通过 MSLiveWallpaper.exe 打开', 'error');
+      showToast('未检测到 LivaPaper 宿主环境，请通过 LivaPaper.exe 打开', 'error');
     }
   }
 

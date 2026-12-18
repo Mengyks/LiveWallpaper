@@ -41,7 +41,7 @@ namespace lwp::players {
 namespace {
 
 // WebView2 用户数据目录（浏览器缓存/cookie/GPUCache 等）：
-//   %LOCALAPPDATA%\LiveWallpaper\WebView2
+//   %LOCALAPPDATA%\LivaPaperCore\WebView2
 // 每个用户独立、无需管理员权限；不入库（在 LOCALAPPDATA 里，不在仓库目录）
 std::wstring WebViewUserDataFolder()
 {
@@ -50,12 +50,12 @@ std::wstring WebViewUserDataFolder()
     std::filesystem::path dir;
     if (n > 0 && n < MAX_PATH)
     {
-        dir = std::filesystem::path(buf) / L"LiveWallpaper" / L"WebView2";
+        dir = std::filesystem::path(buf) / L"LivaPaperCore" / L"WebView2";
     }
     else
     {
         std::error_code ec;
-        dir = std::filesystem::temp_directory_path(ec) / L"LiveWallpaper" / L"WebView2";
+        dir = std::filesystem::temp_directory_path(ec) / L"LivaPaperCore" / L"WebView2";
     }
     std::error_code ec;
     std::filesystem::create_directories(dir, ec);

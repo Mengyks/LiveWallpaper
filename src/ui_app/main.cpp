@@ -1,9 +1,9 @@
 // ============================================================================
-//  ui_app/main —— MSLiveWallpaper UI 原型入口
+//  ui_app/main —— LivaPaper UI 原型入口
 //
 //  用法：
-//    MSLiveWallpaper.exe                 启动界面（托盘常驻）
-//    MSLiveWallpaper.exe --library <dir> 额外加入一个壁纸库目录（可重复，测试用）
+//    LivaPaper.exe                 启动界面（托盘常驻）
+//    LivaPaper.exe --library <dir> 额外加入一个壁纸库目录（可重复，测试用）
 //
 //  单实例：已有实例运行时，通知已有窗口显示主界面后退出。
 // ============================================================================
@@ -83,11 +83,11 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd)
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
-    lwp::log::InitForApp(L"MSLiveWallpaper");
-    lwp::log::Info("===== MSLiveWallpaper UI 进程启动 =====");
+    lwp::log::InitForApp(L"LivaPaper");
+    lwp::log::Info("===== LivaPaper UI 进程启动 =====");
 
     // 单实例：把已运行实例的主界面唤到前台后退出（无 UI 自动化/多开需求）
-    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\MSLiveWallpaper.UI.SingleInstance");
+    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, L"Local\\LivaPaper.UI.SingleInstance");
     const bool alreadyRunning = singleInstance != nullptr && GetLastError() == ERROR_ALREADY_EXISTS;
     if (alreadyRunning)
     {
@@ -136,7 +136,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCmd)
         exitCode = app.Run(instance, showCmd, options.extraLibraries, options.autostart);
     }
 
-    lwp::log::Info("===== MSLiveWallpaper UI 进程结束（退出码 {}）=====", exitCode);
+    lwp::log::Info("===== LivaPaper UI 进程结束（退出码 {}）=====", exitCode);
     lwp::log::Shutdown();
     if (singleInstance)
     {

@@ -7,7 +7,7 @@
 //         - 光栅图用 WIC 缩小为 480 宽的 JPEG 缓存；解码失败则原样使用
 //    2. 包内没有 thumbnail：隐藏 WebView2 控制器加载壁纸（web 页或 video 首帧），
 //       CapturePreview 抓一张 640×360 JPEG，再用 WIC 缩小为 480 宽 JPEG 缓存到
-//       %LOCALAPPDATA%\MSLiveWallpaper\thumbnails\，后续启动直接读缓存。
+//       %LOCALAPPDATA%\LivaPaper\thumbnails\，后续启动直接读缓存。
 //
 //  生成过程使用带消息泵的等待循环（UI 线程不卡死），由 UiApp 每次只驱动一个任务；
 //  缓存文件名由调用方按“壁纸 id + 包内容时间”计算，包更新后自然失效。

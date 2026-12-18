@@ -374,7 +374,7 @@ std::unique_ptr<VideoPlayer::Entry> VideoPlayer::SpawnEntry(const DisplayTarget&
     }
 
     // 每次 Spawn 使用唯一管道名：同一进程内重挂（Ctrl+Alt+R）不会撞名
-    entry->pipeName = std::format(L"\\\\.\\pipe\\LiveWallpaper-mpv-{}-{}-{}",
+    entry->pipeName = std::format(L"\\\\.\\pipe\\LivaPaperCore-mpv-{}-{}-{}",
                                   GetCurrentProcessId(), target.displayIndex, spawnCounter_++);
 
     const std::wstring commandLine = BuildCommandLine(*entry, target.hwnd);

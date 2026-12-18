@@ -1,5 +1,5 @@
 // ============================================================================
-//  player_host —— 播放器子进程入口（LiveWallpaper.exe --player-host）
+//  player_host —— 播放器子进程入口（LivaPaperCore.exe --player-host）
 //
 //  由核心的 RemotePlayer 通过 CreateProcess 启动，/独立于核心运行真正的播放器
 //  实现（WebPlayer / VideoPlayer / PicturePlayer）：

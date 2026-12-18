@@ -2,10 +2,10 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "Debug LiveWallpaper.exe (MSVC)",
+      "name": "Debug LivaPaperCore.exe (MSVC)",
       "type": "cppvsdbg",
       "request": "launch",
-      "program": "${workspaceFolder}\\build\\bin\\LiveWallpaper.exe",
+      "program": "${workspaceFolder}\\build\\bin\\LivaPaperCore.exe",
       "args": [],
       "stopAtEntry": false,
       "cwd": "${workspaceFolder}",

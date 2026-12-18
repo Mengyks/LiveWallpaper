@@ -29,7 +29,7 @@ namespace log = lwp::log;
 
 namespace {
 
-constexpr wchar_t kWindowTitle[] = L"MSLiveWallpaper";
+constexpr wchar_t kWindowTitle[] = L"LivaPaper";
 constexpr UINT kMsgTrayIcon = WM_APP + 1;
 constexpr UINT kMsgOpenSettings = WM_APP + 3;
 constexpr UINT kMsgCoreEvent = WM_APP + 4;   // lParam = new std::string(核心一行 JSON)
@@ -288,7 +288,7 @@ std::wstring TooltipText(const Store& store)
     {
         state = L"播放中";
     }
-    std::wstring text = L"MSLiveWallpaper · " + title + L" · " + state + L" · 音量 " +
+    std::wstring text = L"LivaPaper · " + title + L" · " + state + L" · 音量 " +
                         std::to_wstring(store.volume()) + L"%";
     if (text.size() > 120)
     {
@@ -567,11 +567,13 @@ int UiApp::Run(HINSTANCE instance, int showCmd, std::vector<std::filesystem::pat
     paths_ = AppPaths::Resolve();
     store_ = Store(paths_);
 
+    // 旧版本注册表启动项（MSLiveWallpaper）迁移到 LivaPaper 并清理旧值
+    MigrateLegacyAutoStart(paths_.exeDir / L"LivaPaper.exe");
     autostartEnabled_ = IsAutoStartEnabled();
     if (autostartEnabled_)
     {
         std::string autoErr;
-        if (!SetAutoStartEnabled(true, paths_.exeDir / L"MSLiveWallpaper.exe", autoErr))
+        if (!SetAutoStartEnabled(true, paths_.exeDir / L"LivaPaper.exe", autoErr))
         {
             log::Warn("刷新开机自启动项路径失败：{}", autoErr);
         }
@@ -579,12 +581,13 @@ int UiApp::Run(HINSTANCE instance, int showCmd, std::vector<std::filesystem::pat
     }
 
     wchar_t devBuf[8];
-    devToolsEnabled_ = GetEnvironmentVariableW(L"MSLWP_UI_DEVTOOLS", devBuf, 8) > 0;
+    devToolsEnabled_ = GetEnvironmentVariableW(L"LIVAPAPER_UI_DEVTOOLS", devBuf, 8) > 0 ||
+                       GetEnvironmentVariableW(L"MSLWP_UI_DEVTOOLS", devBuf, 8) > 0;
 
     store_.LoadSettings();
     paths_ = store_.Paths();  // settings.json 可能指定了自定义壁纸库位置
 
-    log::Info("MSLiveWallpaper UI 启动（UI 原型 0.1.0）");
+    log::Info("LivaPaper UI 启动（UI 原型 0.1.0）");
     log::Info("路径：exe={}，ui={}，内置壁纸库={}，用户壁纸库={}，缩略图缓存={}",
               WideToUtf8(paths_.exeDir.wstring()), WideToUtf8(paths_.uiDir.wstring()),
               WideToUtf8(paths_.builtinWallpapers.wstring()),
@@ -604,7 +607,7 @@ int UiApp::Run(HINSTANCE instance, int showCmd, std::vector<std::filesystem::pat
         store_.SaveSettings();
     }
 
-    // 启动核心壁纸服务（LiveWallpaper.exe --managed），把 UI 与真实桌面壁纸合并为一个入口
+    // 启动核心壁纸服务（LivaPaperCore.exe --managed），把 UI 与真实桌面壁纸合并为一个入口
     coreClient_.SetEventSink([this](CoreClient::EventKind kind, const std::string& line) {
         auto* payload = new std::string(line);
         const UINT msg = kind == CoreClient::EventKind::Line ? kMsgCoreEvent : kMsgCoreExited;
@@ -633,7 +636,7 @@ int UiApp::Run(HINSTANCE instance, int showCmd, std::vector<std::filesystem::pat
         DispatchMessageW(&msg);
     }
     SaveNow();
-    log::Info("MSLiveWallpaper UI 退出（退出码 {}）", msg.wParam);
+    log::Info("LivaPaper UI 退出（退出码 {}）", msg.wParam);
     return static_cast<int>(msg.wParam);
 }
 
@@ -1065,7 +1068,7 @@ void UiApp::HideToTray()
         nid.hWnd = hwnd_;
         nid.uID = 1;
         nid.uFlags = NIF_INFO;
-        wcscpy_s(nid.szInfoTitle, L"MSLiveWallpaper");
+        wcscpy_s(nid.szInfoTitle, L"LivaPaper");
         wcscpy_s(nid.szInfo,
                  L"程序仍在后台运行。\n右键托盘图标可暂停壁纸、调节音量或切换壁纸。");
         nid.dwInfoFlags = NIIF_INFO;
@@ -1342,14 +1345,18 @@ void UiApp::InitWebView()
     Microsoft::WRL::ComPtr<CoreWebView2EnvironmentOptions> options =
         Microsoft::WRL::Make<CoreWebView2EnvironmentOptions>();
     // --disable-features=msSmartScreenProtection：WebView2/Edge 的 SmartScreen 导航节流
-    // 会对本地虚拟主机（mslivewallpaper.local / pkg-*.mslivewallpaper.local）做在线检查，
+    // 会对本地虚拟主机（livapaper.local / pkg-*.livapaper.local）做在线检查，
     // 网络受限时每次导航固定等待约 2 秒才提交页面（预览与界面都被拖慢）。
     // 界面页与预览壁纸均为本地可信资源，关闭该检查可让页面即时加载。
     std::wstring browserArgs =
         L"--autoplay-policy=no-user-gesture-required "
         L"--disable-features=msSmartScreenProtection";
     wchar_t portBuf[16];
-    const DWORD portLen = GetEnvironmentVariableW(L"MSLWP_UI_DEBUG_PORT", portBuf, 16);
+    DWORD portLen = GetEnvironmentVariableW(L"LIVAPAPER_UI_DEBUG_PORT", portBuf, 16);
+    if (portLen == 0)
+    {
+        portLen = GetEnvironmentVariableW(L"MSLWP_UI_DEBUG_PORT", portBuf, 16);
+    }
     if (portLen > 0 && portLen < 16)
     {
         browserArgs += L" --remote-debugging-port=";
@@ -1430,10 +1437,10 @@ void UiApp::OnWebViewFatal(const std::string& message)
     log::Error("UI WebView2 不可用：{}", message);
     if (!closing_ && hwnd_)
     {
-        const std::wstring text = L"MSLiveWallpaper 界面加载失败：\n" + Utf8ToWide(message) +
+        const std::wstring text = L"LivaPaper 界面加载失败：\n" + Utf8ToWide(message) +
                                   L"\n\n请确认系统已安装 Microsoft Edge WebView2 Runtime。\n"
                                   L"（托盘图标与右键菜单仍可使用）";
-        MessageBoxW(hwnd_, text.c_str(), L"MSLiveWallpaper", MB_ICONERROR | MB_OK);
+        MessageBoxW(hwnd_, text.c_str(), L"LivaPaper", MB_ICONERROR | MB_OK);
     }
 }
 
@@ -1493,7 +1500,7 @@ void UiApp::SetupWebView()
     if (SUCCEEDED(webview_.As(&webview3)) && webview3)
     {
         const HRESULT mapHr = webview3->SetVirtualHostNameToFolderMapping(
-            L"mslivewallpaper.local", paths_.uiDir.c_str(),
+            L"livapaper.local", paths_.uiDir.c_str(),
             COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS);
         if (FAILED(mapHr))
         {
@@ -1561,7 +1568,7 @@ void UiApp::SetupWebView()
             .Get(),
         &webMessageToken_);
 
-    webview_->AddWebResourceRequestedFilter(L"https://thumb.mslivewallpaper.local/*",
+    webview_->AddWebResourceRequestedFilter(L"https://thumb.livapaper.local/*",
                                             COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
     webview_->add_WebResourceRequested(
         Microsoft::WRL::Callback<ICoreWebView2WebResourceRequestedEventHandler>(
@@ -1587,7 +1594,7 @@ void UiApp::SetupWebView()
                 }
                 if (success)
                 {
-                    log::Info("UI 页面加载完成：https://mslivewallpaper.local/index.html");
+                    log::Info("UI 页面加载完成：https://livapaper.local/index.html");
                 }
                 else
                 {
@@ -1629,7 +1636,7 @@ void UiApp::SetupWebView()
             .Get(),
         &newWindowToken_);
 
-    const std::wstring url = L"https://mslivewallpaper.local/index.html";
+    const std::wstring url = L"https://livapaper.local/index.html";
     const HRESULT navHr = webview_->Navigate(url.c_str());
     if (FAILED(navHr))
     {
@@ -1652,7 +1659,7 @@ void UiApp::OnWebResourceRequested(ICoreWebView2WebResourceRequestedEventArgs* a
     std::wstring uri = uriRaw;
     CoTaskMemFree(uriRaw);
 
-    constexpr std::wstring_view kPrefix = L"https://thumb.mslivewallpaper.local/";
+    constexpr std::wstring_view kPrefix = L"https://thumb.livapaper.local/";
     if (uri.rfind(kPrefix, 0) != 0)
     {
         return;
@@ -1801,7 +1808,7 @@ lwp::json::Value UiApp::BuildStateValue() const
     state.Set("current", BuildCurrentValue());
 
     Value app = Value::MakeObject({});
-    app.Set("name", Value::MakeString("MSLiveWallpaper"));
+    app.Set("name", Value::MakeString("LivaPaper"));
     app.Set("version", Value::MakeString("0.1.0"));
     app.Set("prototype", Value::MakeBool(true));
     app.Set("userWallpapers", Value::MakeString(WideToUtf8(paths_.userWallpapers.wstring())));
@@ -2228,7 +2235,7 @@ std::string UiApp::ThumbCacheKey(const LibraryItem& item) const
 
 std::string UiApp::MakeThumbUrl(const std::string& token, const std::string& cacheKey) const
 {
-    return "https://thumb.mslivewallpaper.local/" + token + "?v=" + cacheKey;
+    return "https://thumb.livapaper.local/" + token + "?v=" + cacheKey;
 }
 
 void UiApp::RebuildThumbnailPlan()
@@ -3433,7 +3440,7 @@ void UiApp::RegisterGlobalHotkeys()
 }
 
 // ============================================================================
-//  核心壁纸服务（LiveWallpaper.exe）集成
+//  核心壁纸服务（LivaPaperCore.exe）集成
 // ============================================================================
 
 std::filesystem::path UiApp::CoreExePath() const
@@ -3444,7 +3451,7 @@ std::filesystem::path UiApp::CoreExePath() const
     {
         return std::filesystem::path(buf);
     }
-    return paths_.exeDir / L"LiveWallpaper.exe";
+    return paths_.exeDir / L"LivaPaperCore.exe";
 }
 
 void UiApp::SendCoreCommand(const lwp::json::Value& message)
@@ -3658,7 +3665,7 @@ void UiApp::ScheduleCoreRestart()
 
 void UiApp::HandleSetAutostart(bool enabled)
 {
-    const std::filesystem::path exe = paths_.exeDir / L"MSLiveWallpaper.exe";
+    const std::filesystem::path exe = paths_.exeDir / L"LivaPaper.exe";
     std::string error;
     if (!SetAutoStartEnabled(enabled, exe, error))
     {
@@ -3679,7 +3686,7 @@ void UiApp::HandleSetAutostart(bool enabled)
 std::wstring UiApp::PreviewHostFor(const std::wstring& id) const
 {
     const std::string hex = std::format("{:016x}", Fnv1a64(WideToUtf8(id)));
-    return L"pkg-" + Utf8ToWide(hex) + L".mslivewallpaper.local";
+    return L"pkg-" + Utf8ToWide(hex) + L".livapaper.local";
 }
 
 void UiApp::InjectPreviewBridgeScript()
@@ -3748,7 +3755,7 @@ std::string UiApp::BuildPreviewUrl(const LibraryItem& item) const
     const std::wstring entryUrl = L"https://" + host + L"/" + EncodeUrlPath(item.pkg.entry);
     if (item.pkg.type == L"video")
     {
-        return WideToUtf8(L"https://mslivewallpaper.local/video-preview.html?src=" +
+        return WideToUtf8(L"https://livapaper.local/video-preview.html?src=" +
                           EncodeUrlComponent(entryUrl));
     }
     return WideToUtf8(entryUrl);

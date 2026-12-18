@@ -82,7 +82,7 @@ std::filesystem::path LogDirectory(std::wstring_view appFolder)
 
 void Init()
 {
-    InitForApp(L"LiveWallpaper");
+    InitForApp(L"LivaPaperCore");
 }
 
 void InitForApp(std::wstring_view appFolder)
@@ -94,7 +94,7 @@ void InitForAppFile(std::wstring_view appFolder, std::wstring_view fileName)
 {
     if (appFolder.empty())
     {
-        appFolder = L"LiveWallpaper";
+        appFolder = L"LivaPaperCore";
     }
     if (fileName.empty())
     {

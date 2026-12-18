@@ -26,7 +26,7 @@ $apiUrl = if ($Release -eq "latest") {
     "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/tags/$Release"
 }
 
-$invokeArgs = @{ UseBasicParsing = $true; Headers = @{ "User-Agent" = "LiveWallpaper-fetch-mpv" } }
+$invokeArgs = @{ UseBasicParsing = $true; Headers = @{ "User-Agent" = "LivaPaperCore-fetch-mpv" } }
 if ($Proxy) { $invokeArgs["Proxy"] = $Proxy }
 
 Write-Host "[fetch_mpv] 查询 release：$apiUrl"

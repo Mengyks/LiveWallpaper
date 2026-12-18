@@ -317,6 +317,34 @@ std::string PathUtf8(const std::filesystem::path& p)
     return lwp::text::WideToUtf8(p.wstring());
 }
 
+// 旧版本（MSLiveWallpaper）数据目录迁移：仅当新目录不存在时整体复制，
+// 保留旧目录作为备份；迁移失败只告警，不阻塞启动。
+void MigrateLegacyDirectory(const std::filesystem::path& legacyDir,
+                            const std::filesystem::path& targetDir, const char* label)
+{
+    std::error_code ec;
+    if (!std::filesystem::is_directory(legacyDir, ec) ||
+        std::filesystem::exists(targetDir, ec))
+    {
+        return;
+    }
+    std::filesystem::create_directories(targetDir.parent_path(), ec);
+    std::filesystem::copy(legacyDir, targetDir,
+                          std::filesystem::copy_options::recursive |
+                              std::filesystem::copy_options::skip_existing,
+                          ec);
+    if (ec)
+    {
+        log::Warn("迁移旧版本{}失败：{}（{} -> {}）", label, ec.message(),
+                  PathUtf8(legacyDir), PathUtf8(targetDir));
+    }
+    else
+    {
+        log::Info("已迁移旧版本{}：{} -> {}", label, PathUtf8(legacyDir),
+                  PathUtf8(targetDir));
+    }
+}
+
 }  // namespace
 
 AppPaths AppPaths::Resolve()
@@ -331,12 +359,14 @@ AppPaths AppPaths::Resolve()
     {
         appData = p.exeDir;
     }
-    p.appDataDir = appData / L"MSLiveWallpaper";
+    p.appDataDir = appData / L"LivaPaper";
     p.settingsFile = p.appDataDir / L"settings.json";
+    // 旧版本（MSLiveWallpaper）设置与用户壁纸库迁移（仅新目录不存在时）
+    MigrateLegacyDirectory(appData / L"MSLiveWallpaper", p.appDataDir, "用户数据");
 
     // 用户导入壁纸库默认位置：
     //   开发布局（<repo>\build\bin\<exe>，存在 <repo>\assets\default_wallpapers）→ <repo>\wallpapers
-    //   其他/安装布局 → %APPDATA%\MSLiveWallpaper\wallpapers（可在设置中更改）
+    //   其他/安装布局 → %APPDATA%\LivaPaper\wallpapers（可在设置中更改）
     std::filesystem::path defaultUserWallpapers;
     {
         std::error_code ec;
@@ -358,9 +388,12 @@ AppPaths AppPaths::Resolve()
     {
         localAppData = p.exeDir;
     }
-    p.localAppDataDir = localAppData / L"MSLiveWallpaper";
+    p.localAppDataDir = localAppData / L"LivaPaper";
     p.thumbCacheDir = p.localAppDataDir / L"thumbnails";
     p.webviewDataDir = p.localAppDataDir / L"WebView2";
+    // 旧版本缩略图缓存迁移（WebView2 缓存不迁移，首次启动自动重建）
+    MigrateLegacyDirectory(localAppData / L"MSLiveWallpaper" / L"thumbnails", p.thumbCacheDir,
+                           "缩略图缓存");
 
     std::error_code ec;
     std::filesystem::create_directories(p.appDataDir, ec);

@@ -1,8 +1,8 @@
 // ============================================================================
-//  ui_app/core_client —— 核心壁纸服务（LiveWallpaper.exe）子进程客户端
+//  ui_app/core_client —— 核心壁纸服务（LivaPaperCore.exe）子进程客户端
 //
 //  把 UI 与真正的壁纸引擎合并为一个使用入口：
-//    - MSLiveWallpaper.exe 启动时拉起 LiveWallpaper.exe --managed [--wallpaper <包目录>]
+//    - LivaPaper.exe 启动时拉起 LivaPaperCore.exe --managed [--wallpaper <包目录>]
 //    - 用匿名管道重定向子进程 stdin/stdout，JSON 行双向通信：
 //        UI → 核心：applyWallpaper / setProperty / setPaused / setVolume / setMuted / shutdown
 //        核心 → UI：status（当前壁纸/暂停原因/音量/静音）/ error

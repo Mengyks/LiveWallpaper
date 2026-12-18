@@ -15,7 +15,7 @@
 //  ---------------------------------------------------------------------------
 //    Start(包)：解析 mpv.exe 位置、校验视频路径、保存 arguments（loop/muted/hwdec）
 //    Attach(显示器)：
-//      1) 生成唯一 IPC 管道名 \\.\pipe\LiveWallpaper-mpv-<pid>-<显示器>-<序号>
+//      1) 生成唯一 IPC 管道名 \\.\pipe\LivaPaperCore-mpv-<pid>-<显示器>-<序号>
 //      2) CreateProcess 启动 mpv：
 //           --no-config --vo=gpu --gpu-context=d3d11 --hwdec=auto-safe
 //           --loop-file=inf --mute=yes --panscan=1.0 --wid=0x<HWND>
